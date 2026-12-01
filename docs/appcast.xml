@@ -3,12 +3,12 @@
     <channel>
         <title>ShipHook</title>
         <item>
-            <title>2.0.3</title>
-            <pubDate>Wed, 02 Dec 2026 09:18:32 +1300</pubDate>
-            <sparkle:version>2612010760</sparkle:version>
-            <sparkle:shortVersionString>2.0.3</sparkle:shortVersionString>
+            <title>2.0.4</title>
+            <pubDate>Wed, 02 Dec 2026 09:32:15 +1300</pubDate>
+            <sparkle:version>2612020919</sparkle:version>
+            <sparkle:shortVersionString>2.0.4</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/maxhewett/ShipHook/releases/download/v2.0.3/ShipHook-2.0.3.zip" length="6450744" type="application/octet-stream" sparkle:edSignature="YCXnSxtIXoMXturcWuPR4K3ivvRfbQ93LPJs2vRrfx+MASH4GEABWqqkNhEWZCNECxUBamEcMUIWWqrDnslVBQ=="/>
+            <enclosure url="https://github.com/maxhewett/ShipHook/releases/download/v2.0.4/ShipHook-2.0.4.zip" length="6529471" type="application/octet-stream" sparkle:edSignature="Q4qXgeD8bI1O+Q/KEeEOCej/DuvcFqrnUNcVGGuvpme5/LjB3ChtyEEuz6VytRPETq9fI0a20Wg21RrW76dkBQ=="/>
         </item>
     </channel>
 </rss>
