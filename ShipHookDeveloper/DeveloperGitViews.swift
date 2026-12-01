@@ -1090,7 +1090,7 @@ private struct DeveloperHistoryTable: NSViewRepresentable {
     }
 }
 
-private struct DeveloperAuthorAvatar: View {
+struct DeveloperAuthorAvatar: View {
     let url: URL?
     let size: CGFloat
 

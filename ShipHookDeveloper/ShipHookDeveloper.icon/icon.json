@@ -72,7 +72,7 @@
           "fill" : {
             "solid" : "extended-gray:1.00000,1.00000"
           },
-          "glass" : false,
+          "glass" : true,
           "image-name" : "Image.png",
           "name" : "Image",
           "position" : {

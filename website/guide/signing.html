@@ -7,6 +7,10 @@
 </ol>
 <pre><code>security find-identity -v -p codesigning</code></pre>
 <p>Use the identity and team shown by the command in ShipHook’s repository signing settings. For a target configured to sign manually, set the exact Developer ID Application identity and team. Enable hardened runtime for the release target and check that embedded components use compatible signing settings.</p>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/dashboard-signing.jpg"><img src="/assets/media/dashboard-signing.jpg" width="1680" height="1073" alt="ShipHook’s Signing tab showing signing readiness, Refresh Signing Identities and stored notarisation profiles" loading="lazy"></a>
+  <figcaption>In the dashboard, open the gear menu and choose Signing. Refresh Signing Identities after importing a certificate on the build Mac.</figcaption>
+</figure>
 <p><a href="https://developer.apple.com/help/account/certificates/create-developer-id-certificates">Apple’s Developer ID certificate guide</a></p>
 <h2 id="notary-profile">Store notarisation credentials</h2>
 <p>Use ShipHook’s notarisation profile setup or store credentials interactively with Xcode’s <code>notarytool</code>. Use the Apple account, app-specific password and team ID for the release account, then select the profile name in ShipHook.</p>
@@ -17,6 +21,10 @@ xcrun notarytool history --keychain-profile "shiphook-notary"</code></pre>
 <p><a href="https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/">Apple’s notarisation workflow</a></p>
 <h2 id="verify">Verify the exported app</h2>
 <p>Run a private test, extract the resulting ZIP and check the app signature and stapled ticket before testing a release.</p>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/developer-result.png"><img src="/assets/media/developer-result.png" width="2100" height="1444" alt="Developer Build Activity showing successful signing and notarisation followed by a private ZIP download" loading="lazy"></a>
+  <figcaption>In ShipHook Developer, open Build Activity, select the completed job and download the app. The job log records signing and notarisation before export.</figcaption>
+</figure>
 <pre><code>codesign --verify --deep --strict --verbose=2 YourApp.app
 xcrun stapler validate YourApp.app
 spctl --assess --type execute --verbose=4 YourApp.app</code></pre>

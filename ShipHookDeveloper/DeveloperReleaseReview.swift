@@ -87,6 +87,7 @@ struct DeveloperReleaseReviewView: View {
     let request: DeveloperJobRequest
     let publishesSparkle: Bool
     let fromAgent: Bool
+    let sourceSubject: String?
     let preview: DeveloperReleasePreview?
     let approving: Bool
     let error: String?
@@ -101,7 +102,10 @@ struct DeveloperReleaseReviewView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     LabeledContent("Source") {
-                        Text("\(request.branch) · \(request.commit)").monospaced().textSelection(.enabled)
+                        Text("origin/\(request.branch) · \(request.commit)").monospaced().textSelection(.enabled)
+                    }
+                    if let sourceSubject, !sourceSubject.isEmpty {
+                        Text(sourceSubject).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                     }
                     LabeledContent("Destination", value: publishesSparkle ? "GitHub and Sparkle" : "GitHub")
                     if let preview {

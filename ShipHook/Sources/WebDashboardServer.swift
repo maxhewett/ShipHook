@@ -641,6 +641,7 @@ final class WebDashboardServer {
     private let snapshotProvider: @MainActor () -> WebDashboardSnapshot
     private let commandHandler: @MainActor (WebDashboardCommand) -> WebDashboardCommandResponse
     private let developerHandler: @MainActor (DeveloperServerCommand) throws -> DeveloperServerResponse
+    private let releaseSourceHandler: @MainActor (String) async throws -> DeveloperReleaseSource
     private let projectSetupHandler: @MainActor (DeveloperProjectSetup, String?, String?, Bool) async throws -> DeveloperProject
     private var server = HttpServer()
     private let securityController = WebDashboardSecurityController()
@@ -654,11 +655,13 @@ final class WebDashboardServer {
         snapshotProvider: @escaping @MainActor () -> WebDashboardSnapshot,
         commandHandler: @escaping @MainActor (WebDashboardCommand) -> WebDashboardCommandResponse,
         developerHandler: @escaping @MainActor (DeveloperServerCommand) throws -> DeveloperServerResponse,
+        releaseSourceHandler: @escaping @MainActor (String) async throws -> DeveloperReleaseSource,
         projectSetupHandler: @escaping @MainActor (DeveloperProjectSetup, String?, String?, Bool) async throws -> DeveloperProject
     ) {
         self.snapshotProvider = snapshotProvider
         self.commandHandler = commandHandler
         self.developerHandler = developerHandler
+        self.releaseSourceHandler = releaseSourceHandler
         self.projectSetupHandler = projectSetupHandler
     }
 
@@ -946,6 +949,9 @@ final class WebDashboardServer {
         }
         server.GET["/api/v1/developer/build-log"] = { [weak self] request in
             self?.handleDeveloperRequest(request, route: .releaseLog) ?? .internalServerError
+        }
+        server.GET["/api/v1/developer/release-source"] = { [weak self] request in
+            self?.handleReleaseSource(request) ?? .internalServerError
         }
         server.POST["/api/v1/developer/check"] = { [weak self] request in
             self?.handleDeveloperRequest(request, route: .check) ?? .internalServerError
@@ -1909,6 +1915,18 @@ final class WebDashboardServer {
     private func performDeveloper(_ command: DeveloperServerCommand) throws -> DeveloperServerResponse {
         try DispatchQueue.main.sync {
             try MainActor.assumeIsolated { try developerHandler(command) }
+        }
+    }
+
+    private func handleReleaseSource(_ request: HttpRequest) -> HttpResponse {
+        guard let access = securityController.developerAccess(request: request), access.canPublish else {
+            return unauthorizedJSONResponse(request: request)
+        }
+        do {
+            let source = try waitForAsync { try await self.releaseSourceHandler(access.repositoryID) }
+            return jsonResponse(for: source, request: request)
+        } catch {
+            return errorResponse(message: error.localizedDescription, request: request)
         }
     }
 

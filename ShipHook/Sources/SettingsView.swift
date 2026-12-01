@@ -9,62 +9,32 @@ struct SettingsView: View {
     @State private var dashboardLocalAddress = ""
 
     var body: some View {
-        TabView {
-            settingsTab {
-                generalPanel
-            }
-            .tabItem { Label("General", systemImage: "gearshape") }
+        VStack(spacing: 0) {
+            TabView {
+                settingsTab {
+                    generalPanel
+                }
+                .tabItem { Label("General", systemImage: "gearshape") }
 
-            settingsTab {
-                launchAtLoginPanel
-                webDashboardPanel
-            }
-            .tabItem { Label("Automation", systemImage: "bolt") }
+                settingsTab {
+                    launchAtLoginPanel
+                    webDashboardPanel
+                }
+                .tabItem { Label("Automation", systemImage: "bolt") }
 
-            settingsTab {
-                updatePanel
-            }
-            .tabItem { Label("Updates", systemImage: "sparkles") }
+                settingsTab {
+                    updatePanel
+                }
+                .tabItem { Label("Updates", systemImage: "sparkles") }
 
-            settingsTab {
-                filesPanel
+                settingsTab {
+                    filesPanel
+                }
+                .tabItem { Label("Files", systemImage: "folder") }
             }
-            .tabItem { Label("Files", systemImage: "folder") }
+            ServerConfigurationFooter()
         }
         .frame(minWidth: 560, minHeight: 460)
-        .background(
-            ZStack {
-                LinearGradient(
-                    colors: [Color.white.opacity(0.09), Color.cyan.opacity(0.04)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                Rectangle()
-                    .fill(.ultraThinMaterial.opacity(0.74))
-                RadialGradient(
-                    colors: [Color.cyan.opacity(0.20), Color.clear],
-                    center: .topTrailing,
-                    startRadius: 12,
-                    endRadius: 420
-                )
-            }
-        )
-        .overlay(alignment: .bottomTrailing) {
-            if appState.hasUnsavedChanges {
-                Button {
-                    appState.saveConfiguration()
-                } label: {
-                    Label("Save Changes", systemImage: "square.and.arrow.down.fill")
-                        .labelStyle(.titleAndIcon)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
-                }
-                .buttonStyle(GlassActionButtonStyle())
-                .padding(.trailing, 24)
-                .padding(.bottom, 24)
-                .shadow(color: .black.opacity(0.18), radius: 18, y: 10)
-            }
-        }
         .onAppear {
             appState.refreshLaunchAtLoginStatus()
         }
@@ -72,28 +42,17 @@ struct SettingsView: View {
 
     private func settingsTab<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 10) {
                 content()
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
         }
-        .padding(12)
-        .background(
-            .regularMaterial,
-            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(.white.opacity(0.12))
-        }
-        .shadow(color: .black.opacity(0.12), radius: 20, y: 8)
     }
 
     private var generalPanel: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("General", systemImage: "slider.horizontal.3")
-                .font(.title3.bold())
+                .font(.headline)
 
             HStack(alignment: .top, spacing: 14) {
                 settingsField(
@@ -159,13 +118,13 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .glassSection()
+        .serverSection()
     }
 
     private var launchAtLoginPanel: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("Launch at Login", systemImage: "power")
-                .font(.title3.bold())
+                .font(.headline)
 
             Toggle(isOn: Binding(
                 get: { appState.launchesAtLogin },
@@ -189,13 +148,13 @@ struct SettingsView: View {
                     .foregroundStyle(launchAtLoginError == nil ? Color.secondary : Color.red)
             }
         }
-        .glassSection()
+        .serverSection()
     }
 
     private var webDashboardPanel: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("Web Dashboard", systemImage: "globe")
-                .font(.title3.bold())
+                .font(.headline)
 
             Toggle(isOn: Binding(
                 get: { appState.configuration.webDashboardEnabled },
@@ -267,7 +226,7 @@ struct SettingsView: View {
                 Spacer()
             }
         }
-        .glassSection()
+        .serverSection()
         .onAppear { dashboardLocalAddress = appState.configuration.webDashboardLocalAddress ?? "" }
         .onChange(of: appState.configuration.webDashboardLocalAddress) { _, address in
             dashboardLocalAddress = address ?? ""
@@ -280,7 +239,7 @@ struct SettingsView: View {
     private var updatePanel: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("Updates", systemImage: "sparkles")
-                .font(.title3.bold())
+                .font(.headline)
 
             HStack(alignment: .top, spacing: 14) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -314,13 +273,13 @@ struct SettingsView: View {
                     .foregroundStyle(.orange)
             }
         }
-        .glassSection()
+        .serverSection()
     }
 
     private var filesPanel: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("Files", systemImage: "folder")
-                .font(.title3.bold())
+                .font(.headline)
 
             summaryItem(title: "Config Location", value: appState.configPath, symbol: "doc.text")
 
@@ -342,7 +301,7 @@ struct SettingsView: View {
                 Spacer()
             }
         }
-        .glassSection()
+        .serverSection()
     }
 
     private func applyDashboardLocalAddress() {

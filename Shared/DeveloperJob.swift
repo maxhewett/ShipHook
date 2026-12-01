@@ -70,8 +70,15 @@ struct DeveloperProject: Codable, Identifiable, Equatable {
     var prefersCuratedReleaseNotes: Bool? = nil
     var customReleaseNotesPath: String? = nil
     var usesCustomServerReleaseNotes: Bool? = nil
+    var supportsReleaseSource: Bool? = nil
 
     var slug: String { "\(owner)/\(repository)" }
+}
+
+struct DeveloperReleaseSource: Codable, Equatable {
+    let branch: String
+    let commit: String
+    let subject: String
 }
 
 struct DeveloperReleaseBuild: Codable, Identifiable {

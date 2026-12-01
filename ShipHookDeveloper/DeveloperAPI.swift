@@ -101,6 +101,14 @@ struct DeveloperAPI {
     func serverStatus() async throws -> DeveloperProjectServerStatus { try await json("status") }
     func releases() async throws -> [DeveloperReleaseBuild] { try await json("releases") }
     func buildLog() async throws -> DeveloperReleaseLog { try await json("build-log") }
+    func releaseSource() async throws -> DeveloperReleaseSource {
+        let source: DeveloperReleaseSource = try await json("release-source")
+        guard !source.branch.isEmpty, source.commit.utf8.count == 40,
+              source.commit.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw DeveloperJobError("The build Mac returned an invalid release commit.")
+        }
+        return source
+    }
     func checkServer() async throws {
         let _: DeveloperProjectServerStatus = try await json(post("check"))
     }
@@ -257,25 +265,150 @@ enum DeveloperCredentials {
         guard status == errSecSuccess else { throw DeveloperJobError("Could not save the developer token in Keychain (\(status)).") }
     }
 
-    static func forget(server: String) {
+    @discardableResult
+    static func forget(server: String) -> OSStatus {
         SecItemDelete(query(server: server) as CFDictionary)
+    }
+}
+
+struct DeveloperGitHubProfile: Codable, Equatable, Identifiable {
+    let id: Int
+    let login: String
+    let name: String?
+    private let pictureURL: URL?
+
+    enum CodingKeys: String, CodingKey {
+        case id, login, name
+        case pictureURL = "avatar_url"
+    }
+
+    var avatarURL: URL? {
+        guard let pictureURL, pictureURL.scheme == "https", pictureURL.host == "avatars.githubusercontent.com" else { return nil }
+        return pictureURL
+    }
+
+    var displayName: String {
+        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return login }
+        return name
     }
 }
 
 enum DeveloperGitHubCredentials {
     static let revisionKey = "DeveloperGitHubCredentialRevision"
-    private static let account = "github.com:personal-access-token"
+    private static let accountsKey = "DeveloperGitHubAccounts"
+    private static let legacyAccount = "github.com:personal-access-token"
 
-    static func load() -> String? { DeveloperCredentials.load(server: account) }
+    enum Selection: Codable, Equatable {
+        case legacy, system, account(Int)
+    }
 
-    static func save(_ token: String) throws {
+    struct Accounts: Codable, Equatable {
+        var profiles: [DeveloperGitHubProfile] = []
+        var selection: Selection = .legacy
+
+        var activeProfile: DeveloperGitHubProfile? {
+            guard case let .account(id) = selection else { return nil }
+            return profiles.first { $0.id == id }
+        }
+    }
+
+    static func accounts() -> Accounts {
+        guard let data = UserDefaults.standard.data(forKey: accountsKey),
+              let accounts = try? JSONDecoder().decode(Accounts.self, from: data) else { return Accounts() }
+        return accounts
+    }
+
+    static func load() throws -> String? {
+        switch accounts().selection {
+        case .legacy: return legacyToken()
+        case .system: return nil
+        case let .account(id):
+            guard let token = DeveloperCredentials.load(server: key(for: id)) else {
+                throw DeveloperJobError("This account’s GitHub token is unavailable. Add the account again or switch to another account.")
+            }
+            return token
+        }
+    }
+
+    static func legacyToken() -> String? { DeveloperCredentials.load(server: legacyAccount) }
+
+    static func validatedToken(_ token: String) throws -> String {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
         guard !trimmed.isEmpty, trimmed.unicodeScalars.allSatisfy(allowed.contains) else {
             throw DeveloperJobError("Enter a GitHub personal access token.")
         }
-        try DeveloperCredentials.save(trimmed, server: account)
+        return trimmed
     }
 
-    static func forget() { DeveloperCredentials.forget(server: account) }
+    static func profile(for token: String) async throws -> DeveloperGitHubProfile {
+        var request = URLRequest(url: URL(string: "https://api.github.com/user")!,
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let response = response as? HTTPURLResponse else {
+            throw DeveloperJobError("GitHub returned an invalid response.")
+        }
+        switch response.statusCode {
+        case 200: return try JSONDecoder().decode(DeveloperGitHubProfile.self, from: data)
+        case 401: throw DeveloperJobError("GitHub rejected this token. Check whether it expired or was revoked.")
+        case 429:
+            fallthrough
+        case 403 where response.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0"
+            || response.value(forHTTPHeaderField: "Retry-After") != nil:
+            throw DeveloperJobError("GitHub is rate-limiting requests. Try again later.")
+        default: throw DeveloperJobError("GitHub returned HTTP \(response.statusCode) while checking the account.")
+        }
+    }
+
+    static func save(_ token: String, for profile: DeveloperGitHubProfile, in accounts: Accounts) throws -> Accounts {
+        var updated = accounts
+        updated.profiles.removeAll { $0.id == profile.id }
+        updated.profiles.append(profile)
+        updated.profiles.sort { $0.login.localizedCaseInsensitiveCompare($1.login) == .orderedAscending }
+        updated.selection = .account(profile.id)
+        try DeveloperCredentials.save(token, server: key(for: profile.id))
+        try persist(updated)
+        if legacyToken() == token { DeveloperCredentials.forget(server: legacyAccount) }
+        return updated
+    }
+
+    static func select(_ selection: Selection, in accounts: Accounts) throws -> Accounts {
+        if case let .account(id) = selection, DeveloperCredentials.load(server: key(for: id)) == nil {
+            throw DeveloperJobError("This account’s token is missing from Keychain. Add the account again with a new token.")
+        }
+        var updated = accounts
+        updated.selection = selection
+        try persist(updated)
+        return updated
+    }
+
+    static func forget(_ profile: DeveloperGitHubProfile, in accounts: Accounts) throws -> Accounts {
+        try removeToken(key(for: profile.id))
+        var updated = accounts
+        updated.profiles.removeAll { $0.id == profile.id }
+        if updated.selection == .account(profile.id) { updated.selection = .system }
+        try persist(updated)
+        return updated
+    }
+
+    static func forgetLegacy(in accounts: Accounts) throws -> Accounts {
+        try removeToken(legacyAccount)
+        return accounts.selection == .legacy ? try select(.system, in: accounts) : accounts
+    }
+
+    private static func removeToken(_ account: String) throws {
+        let status = DeveloperCredentials.forget(server: account)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw DeveloperJobError("Could not remove the GitHub token from Keychain (\(status)).")
+        }
+    }
+
+    private static func persist(_ accounts: Accounts) throws {
+        UserDefaults.standard.set(try JSONEncoder().encode(accounts), forKey: accountsKey)
+        UserDefaults.standard.set(UUID().uuidString, forKey: revisionKey)
+    }
+
+    private static func key(for id: Int) -> String { "github.com:personal-access-token:\(id)" }
 }

@@ -144,6 +144,7 @@ To sign in from the companion, call `POST /api/v1/developer/sign-in/start` to ge
 | --- | --- | --- |
 | GET | `/api/v1/developer/project` | Project identity, allowed branches, and token capabilities |
 | GET | `/api/v1/developer/status` | Release mode, current check or build phase, timestamps, and announced appcast commits |
+| GET | `/api/v1/developer/release-source` | Current GitHub release branch, full source SHA, and commit subject. Requires `developer-publish`. |
 | GET | `/api/v1/developer/releases` | Latest 50 completed releases for the connected project |
 | GET | `/api/v1/developer/build-log` | Latest release-pipeline log tail and status. Requires `developer-publish`. |
 | POST | `/api/v1/developer/check` | Check the configured GitHub branch without building or publishing. Poll `status` for the result. |
@@ -153,6 +154,10 @@ To sign in from the companion, call `POST /api/v1/developer/sign-in/start` to ge
 | GET | `/api/v1/developer/download?id=JOB_ID` | ZIP of the signed and notarized app from a completed private test |
 
 Send `repositoryID`, `branch`, the full Git commit SHA as `commit`, and `action` of `preview`, `test`, `beta`, or `stable`. Private build commits must be reachable from an allowed branch. Releases require the most recent source commit on the configured release branch. ShipHook walks past its generated appcast commits when resolving the source commit. The same request returns its existing job while queued or running. Terminal job states are `completed`, `skipped`, `failed`, and `cancelled`.
+
+Check `supportsReleaseSource` in the project response to discover the release-source endpoint. Use the returned branch and SHA to open a release review from any local branch. ShipHook verifies the approved source again when the job starts.
+
+ShipHook Developer’s executable accepts `--help` and `--cli --help`. In Developer, open **Server Status → Agent Access → Agent Commands** to copy the command with the installed path. Use `--cli projects` to find the saved project ID, `--cli publish PROJECT_ID stable` to prepare a release request from GitHub, and `--cli jobs PROJECT_ID` to find its build after approval. Use `--cli watch PROJECT_ID JOB_ID` for live JSON updates and `--cli log PROJECT_ID JOB_ID` for the job log. Call `job`, `wait`, and `log` in MCP for the same job information.
 
 The corresponding app actions are **Build Preview** (`preview`), **Build for Testing** (`test`), **Publish Beta** (`beta`), and **Publish Stable** (`stable`). A direct API request using a publish-scoped token can publish immediately. Local CLI and MCP release requests go through approval in the Mac app before it sends this request. **Run Working Copy** uses its own endpoint and requires ShipHook 2.0 or later on the build Mac.
 

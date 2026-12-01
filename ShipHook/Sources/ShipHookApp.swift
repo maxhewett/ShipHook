@@ -7,6 +7,8 @@ struct ShipHookApp: App {
     @StateObject private var updater = AppUpdater()
 
     #if DEBUG && SHIPHOOK_MEDIA
+    @NSApplicationDelegateAdaptor(ShipHookMediaWindow.self) private var mediaWindow
+
     init() {
         if ProcessInfo.processInfo.environment["SHIPHOOK_MEDIA_DASHBOARD_ONLY"] == "1" {
             do {
@@ -37,7 +39,6 @@ struct ShipHookApp: App {
                 #if DEBUG && SHIPHOOK_MEDIA
                 .preferredColorScheme(.dark)
                 .allowsHitTesting(false)
-                .task { await appState.captureWebsiteMedia() }
                 #else
                 .task {
                     BetaBranding.applyBetaApplicationIconIfNeeded()
@@ -50,8 +51,7 @@ struct ShipHookApp: App {
         .windowResizability(.contentSize)
         .defaultPosition(.center)
         #if DEBUG && SHIPHOOK_MEDIA
-        .defaultSize(width: 1240, height: 800)
-        .defaultLaunchBehavior(.presented)
+        .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         #endif
 
@@ -73,6 +73,33 @@ struct ShipHookApp: App {
         #endif
     }
 }
+
+#if DEBUG && SHIPHOOK_MEDIA
+@MainActor
+private final class ShipHookMediaWindow: NSObject, NSApplicationDelegate {
+    private var window: NSWindow?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        let state = AppState()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1240, height: 800),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.title = "ShipHook"
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = NSHostingView(rootView: ContentView()
+            .environmentObject(state)
+            .environmentObject(AppUpdater())
+            .preferredColorScheme(.dark)
+            .allowsHitTesting(false))
+        self.window = window
+        window.center()
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        Task { await state.captureWebsiteMedia() }
+    }
+}
+#endif
 
 private enum BetaBranding {
     private static var didApply = false
@@ -139,11 +166,12 @@ private struct MenuBarContentView: View {
 
             Divider()
 
-            Button("Check Now") {
-                appState.triggerManualPoll()
+            Button("Check All on GitHub") {
+                appState.triggerRepositoryInspection()
             }
+            .disabled(appState.configuration.repositories.isEmpty)
 
-            Button("Open Dashboard") {
+            Button("Open Server Workspace") {
                 openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
             }

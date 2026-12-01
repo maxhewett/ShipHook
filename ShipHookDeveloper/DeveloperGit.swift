@@ -406,6 +406,11 @@ enum DeveloperGit {
         return compare(checkout.head, with: sha, at: checkout.path) ?? .remoteUpdated
     }
 
+    static func checkoutHead(at path: URL) throws -> (branch: String, commit: String) {
+        let branch = (try? git(["symbolic-ref", "--quiet", "--short", "HEAD"], at: path)) ?? ""
+        return (branch, try git(["rev-parse", "--verify", "HEAD"], at: path))
+    }
+
     private static func branchRevision(in output: String, ref: String) -> String? {
         let suffix = "\t" + ref
         return output.split(whereSeparator: \.isNewline).first { $0.hasSuffix(suffix) }
@@ -427,8 +432,8 @@ enum DeveloperGit {
             let pullRequest = try JSONDecoder().decode([DeveloperPullRequest].self, from: Data(json.utf8)).first
             return .init(pullRequest: pullRequest, error: nil)
         } catch {
-            if let remoteError = error as? DeveloperGitRemoteError {
-                return .init(pullRequest: nil, error: remoteError.localizedDescription)
+            if error is DeveloperGitRemoteError || error is DeveloperJobError {
+                return .init(pullRequest: nil, error: error.localizedDescription)
             }
             if (try? gh(["--version"], at: checkout.path)) == nil {
                 return .init(pullRequest: nil, error: "Install the GitHub CLI, then run gh auth login in Terminal.")
@@ -438,6 +443,12 @@ enum DeveloperGit {
             }
             return .init(pullRequest: nil, error: "GitHub didn’t return pull requests. Check your repository access and connection.")
         }
+    }
+
+    static func systemGitHubProfile() -> DeveloperGitHubProfile? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        guard let json = try? gh(["api", "--hostname", "github.com", "user"], at: home, usingAppToken: false) else { return nil }
+        return try? JSONDecoder().decode(DeveloperGitHubProfile.self, from: Data(json.utf8))
     }
 
     static func releaseChanges(for checkout: DeveloperCheckout, commit: String, prefix: String?) throws -> DeveloperReleaseChanges {
@@ -451,10 +462,21 @@ enum DeveloperGit {
 
     static func releasePreview(for request: DeveloperJobRequest, project: DeveloperProject, checkout: DeveloperCheckout) -> DeveloperReleasePreview {
         let target = project.pushTargets?.first { $0.name == project.name && $0.branch == request.branch && $0.scheme == project.xcodeScheme }
-        let changes = try? releaseChanges(for: checkout, commit: request.commit, prefix: project.releaseTagPrefix)
         let previous = request.action == .beta ? target?.publishedBetaVersion : target?.publishedVersion
-        var preview = DeveloperReleasePreview(lastRelease: previous ?? changes?.tag, commitChanges: changes?.commits ?? [],
-                                              autoIncrementsBuild: target?.autoIncrementBuild == true)
+        var preview = DeveloperReleasePreview(lastRelease: previous, autoIncrementsBuild: target?.autoIncrementBuild == true)
+        let object = "\(request.commit)^{commit}"
+        if (try? git(["cat-file", "-e", object], at: checkout.path)) == nil {
+            // Fetch only the objects needed for review. Keep local branches, remote-tracking refs, and FETCH_HEAD intact.
+            _ = try? remoteGit(["fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", "refs/heads/" + request.branch],
+                               at: checkout.path, idleTimeout: 15)
+        }
+        guard (try? git(["cat-file", "-e", object], at: checkout.path)) != nil else {
+            preview.notesSource = "The build Mac will read the version and notes from this GitHub commit."
+            return preview
+        }
+        let changes = try? releaseChanges(for: checkout, commit: request.commit, prefix: project.releaseTagPrefix)
+        preview.lastRelease = previous ?? changes?.tag
+        preview.commitChanges = changes?.commits ?? []
         if let scheme = project.xcodeScheme {
             let worktree = FileManager.default.temporaryDirectory.appendingPathComponent("shiphook-review-\(UUID().uuidString)")
             if (try? git(["worktree", "add", "--detach", "--quiet", worktree.path, request.commit], at: checkout.path)) != nil {
@@ -1248,7 +1270,7 @@ enum DeveloperGit {
 
     private static func remoteGit(_ arguments: [String], at path: URL, cancellation: CommandCancellation? = nil,
                                   idleTimeout: TimeInterval = 45, onOutput: ((String) -> Void)? = nil) throws -> String {
-        let token = DeveloperGitHubCredentials.load()
+        let token = try DeveloperGitHubCredentials.load()
         let authorization = token.map { Data("x-access-token:\($0)".utf8).base64EncodedString() }
         var environment = ["GIT_ASKPASS": "/usr/bin/false", "SSH_ASKPASS_REQUIRE": "never", "GCM_INTERACTIVE": "never"]
         let inherited = ProcessInfo.processInfo.environment
@@ -1302,16 +1324,16 @@ enum DeveloperGit {
         return error
     }
 
-    private static func gh(_ arguments: [String], at path: URL) throws -> String {
+    private static func gh(_ arguments: [String], at path: URL, usingAppToken: Bool = true) throws -> String {
         let executable = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/opt/local/bin/gh"].first(where: FileManager.default.isExecutableFile(atPath:)) ?? "gh"
-        let token = DeveloperGitHubCredentials.load()
+        let token = usingAppToken ? try DeveloperGitHubCredentials.load() : nil
         var environment = ["GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"]
         if let token {
             environment["GH_TOKEN"] = token
             environment["GH_HOST"] = "github.com"
         }
         do {
-            return try ProcessCommandRunner(idleTimeout: 20, noninteractive: true, removingEnvironment: token == nil ? [] : ["GH_DEBUG"])
+            return try ProcessCommandRunner(idleTimeout: 20, noninteractive: true, removingEnvironment: ["GH_DEBUG"])
                 .run(executable, arguments: arguments, currentDirectory: path.path, environment: environment)
                 .output.trimmingCharacters(in: .whitespacesAndNewlines)
         } catch let error as CommandError {

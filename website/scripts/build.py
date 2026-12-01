@@ -12,7 +12,7 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "dist"
 ORIGIN = "https://shiphook.maxhewett.com"
-STATIC_URL = re.compile(r'(?<=")/(?:assets/(?:brand|media|projects)/[\w.-]+|(?:site|wiki)\.(?:css|js))(?=")')
+STATIC_URL = re.compile(r'(?<=")/(?:assets/(?:brand|media|projects)/[\w.-]+|(?:site|wiki|wiki-theme)\.(?:css|js))(?=")')
 GUIDES = (
     ("build-mac", "Set up the build Mac", "Install Xcode, connect a repository and run the first build."),
     ("signing", "Signing and notarisation", "Install Developer ID, configure a notary profile and verify the exported app."),
@@ -94,16 +94,17 @@ def page(slug, title, description, content, toc=""):
     )
     back_link = '<p class="wiki-back"><a href="/wiki/">All guides</a></p>' if slug else ""
     return f'''<!doctype html>
-<html lang="en-NZ">
+<html lang="en-NZ" class="wiki">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="description" content="{html.escape(description)}">
-<meta name="theme-color" content="#f8f8f4">
+<meta name="color-scheme" content="light dark">
 <link rel="canonical" href="{ORIGIN}{current}">
 <link rel="icon" href="/assets/media/shiphook-icon.png">
 <link rel="stylesheet" href="/site.css">
 <link rel="stylesheet" href="/wiki.css">
+<script src="/wiki-theme.js"></script>
 <script src="/wiki.js" defer></script>
 <title>{html.escape(title)}{' · ShipHook Wiki' if slug else ''}</title>
 </head>
@@ -118,6 +119,14 @@ def page(slug, title, description, content, toc=""):
 </div></header>
 <div class="wrap wiki-layout">
 <aside class="wiki-sidebar">
+  <div class="wiki-appearance" hidden>
+    <label for="wiki-theme">Appearance</label>
+    <select id="wiki-theme">
+      <option value="system">System</option>
+      <option value="light">Light</option>
+      <option value="dark">Dark</option>
+    </select>
+  </div>
   <div class="wiki-search" role="search" aria-label="Wiki search" hidden>
     <label for="wiki-query">Search wiki</label>
     <input id="wiki-query" type="search" placeholder="Search guides…" autocomplete="off" aria-controls="wiki-results">

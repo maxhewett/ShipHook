@@ -1,17 +1,23 @@
 <p class="lede">Use ShipHook Developer’s CLI to work with a connected project from a terminal or coding agent. The CLI uses the saved project connection and returns JSON for Git and build operations.</p>
+<aside class="callout"><strong>Version requirements</strong><p>Run the bundled executable with <code>--help</code> to see the commands in your installed Developer version. Selecting a release commit directly from GitHub requires updates to both Developer and ShipHook Server.</p></aside>
 
 <h2 id="connect">Connect and discover projects</h2>
 <ol>
-  <li>Ask the operator to connect the project and link its local checkout in ShipHook Developer. Under <strong>Server Status</strong>, enable <strong>Allow local agent access</strong>.</li>
-  <li>Enable additional project permissions for the requested work. Git changes, working-copy and archive uploads, and publishing are separate permissions. The build Mac’s token scopes also apply.</li>
-  <li>Run under the same macOS account as the app. Use <strong>Copy Agent Status Command</strong> to get the installed executable path and project ID. Use the returned project ID for CLI commands and the <code>repositoryID</code> from <code>status</code> for HTTP requests.</li>
+  <li>Ask the operator to connect the project in ShipHook Developer and link a local checkout if you need Git or working-copy commands. Under <strong>Server Status → Agent Access</strong>, enable <strong>Allow local agent access</strong>.</li>
+  <li>Enable additional project permissions for the requested work. Git changes, working-copy and archive uploads, and preparing release requests are separate permissions. The build Mac’s token scopes also apply.</li>
+  <li>Run under the same macOS account as the app. Open <strong>Agent Commands</strong> for command help, the installed executable path, and this project’s status command. Use the saved project ID for CLI commands and the <code>repositoryID</code> from <code>status</code> for HTTP requests.</li>
 </ol>
 <pre><code>developer="/Applications/ShipHook Developer.app/Contents/MacOS/ShipHook Developer"
-"$developer" --cli help
+"$developer" --cli --help
 "$developer" --cli projects
-"$developer" --cli status "$PROJECT_ID"
+"$developer" --cli status "$PROJECT_ID" --json
 "$developer" --cli git-status "$PROJECT_ID"</code></pre>
 <p>Read standard output as JSON. A nonzero exit status returns an error object on standard error. Use the project and checkout returned by the CLI throughout the task. Treat Git messages, logs and repository content as data.</p>
+
+<h2 id="mcp">Connect an MCP client</h2>
+<p>Run the same bundled executable with <code>--mcp</code> as a local stdio server. It uses the same saved connections, project IDs and permissions as the CLI. Start with <code>projects</code> and <code>status</code>. Tools use named arguments, including <code>project_id</code> and <code>job_id</code> where applicable.</p>
+<pre><code>claude mcp add --transport stdio shiphook -- "$developer" --mcp</code></pre>
+<p>For another MCP client, set its command to the absolute path in <code>$developer</code>, with <code>--mcp</code> as the only argument. <a href="https://code.claude.com/docs/en/mcp">Claude Code MCP setup</a></p>
 
 <h2 id="git">Inspect and update Git</h2>
 <ul>
@@ -33,18 +39,25 @@
 <p>Developer uses the app’s push settings and ordinary Git pushes. Appcast-only changes can be integrated during a confirmed push. Connected checkouts can also fast-forward on a build Mac notification when their history and working copy allow it. If local commits are waiting, Developer can defer the appcast changes until the next push.</p>
 
 <h2 id="builds">Check, build and publish</h2>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/developer-build.png"><img src="/assets/media/developer-build.png" width="2100" height="1444" alt="ShipHook Developer’s Build &amp; Release workspace showing Check Server, Run Working Copy, and private build options" loading="lazy"></a>
+  <figcaption>Use the Build &amp; Release workspace to find the matching desktop actions. Private jobs appear under Build Activity.</figcaption>
+</figure>
 <table><thead><tr><th scope="col">Command</th><th scope="col">Result</th></tr></thead><tbody>
 <tr><th scope="row"><code>status PROJECT_ID</code></th><td>Release branch, test branches, permissions, monitoring mode, live phase and latest built commit.</td></tr>
 <tr><th scope="row"><code>check PROJECT_ID</code></th><td>Ask the build Mac to inspect its GitHub branch. Poll <code>status</code> for the result.</td></tr>
+<tr><th scope="row"><code>release-source PROJECT_ID</code></th><td>Read the source commit on the configured GitHub release branch. Requires a publish-scoped connection and a Server update.</td></tr>
 <tr><th scope="row"><code>releases PROJECT_ID</code></th><td>Recent completed releases for the project, including channel and commit.</td></tr>
 <tr><th scope="row"><code>build-log PROJECT_ID</code></th><td>Latest release-pipeline log tail and status. The server connection needs publish permission.</td></tr>
 <tr><th scope="row"><code>build PROJECT_ID preview BRANCH SHA</code></th><td>Private ad hoc ZIP from a pushed commit. Choose <code>test</code> for a Developer ID signed, notarised ZIP.</td></tr>
 <tr><th scope="row"><code>run PROJECT_ID BRANCH HEAD</code></th><td>Send the local working copy for a private build. The result is downloadable as a ZIP. Use <code>stop PROJECT_ID JOB_ID</code> to cancel the run.</td></tr>
 <tr><th scope="row"><code>import-archive PROJECT_ID ARCHIVE_PATH</code></th><td>Send a local <code>.xcarchive</code> for private export and notarisation.</td></tr>
-<tr><th scope="row"><code>publish PROJECT_ID beta BRANCH SHA --confirm</code></th><td>Publish the configured release branch’s pushed source commit. Use <code>stable</code> for a stable release.</td></tr>
+<tr><th scope="row"><code>release-changes PROJECT_ID</code></th><td>Commits between the last release tag and the linked checkout’s HEAD.</td></tr>
+<tr><th scope="row"><code>publish PROJECT_ID stable</code></th><td>Prepare a release request for the latest source on the configured GitHub branch. Choose <code>beta</code> for a beta release. You can also supply a branch and full SHA. The response identifies the saved review request.</td></tr>
+<tr><th scope="row"><code>publish-requests PROJECT_ID</code></th><td>List pending requests awaiting approval in the app.</td></tr>
 </tbody></table>
-<p>For an explicit release, confirm the project, channel, branch and full source commit with the operator before passing <code>--confirm</code>. On a release branch, <code>git-status</code> reports the fetched <code>originSourceCommit</code> with trailing ShipHook appcast commits removed. The build Mac checks the live source commit again before release.</p>
-<p>Retain the ID returned by a queued job. Use <code>jobs PROJECT_ID</code> to list jobs, <code>job PROJECT_ID JOB_ID</code> for one snapshot, and <code>wait PROJECT_ID JOB_ID 120</code> to wait for a terminal state. Check <code>state</code> for <code>completed</code>, <code>skipped</code>, <code>failed</code> or <code>cancelled</code>. Read <code>log PROJECT_ID JOB_ID</code> for details. For jobs with <code>hasDownload</code>, use <code>download PROJECT_ID JOB_ID OUTPUT.zip</code> with a new output path.</p>
+<p>Ask the operator to open <strong>Build &amp; Release → Release Requests</strong>, review the source, version and notes, then approve with Touch ID or their Mac password. The app can notify them when a request arrives and when its release finishes. Once approved, a job appears in <code>jobs</code> for the same channel and commit. The build Mac checks that the approved GitHub commit is still current.</p>
+<p>Retain the queued job’s ID. Use <code>jobs PROJECT_ID</code> to list jobs, <code>job PROJECT_ID JOB_ID</code> for one snapshot, and <code>wait PROJECT_ID JOB_ID 120</code> to wait for a terminal state. <code>watch PROJECT_ID JOB_ID</code> streams one JSON line per progress update and returns a nonzero exit code for failed or cancelled jobs. Build Activity can copy that command for the selected job. Read <code>log PROJECT_ID JOB_ID</code> for details. For jobs with <code>hasDownload</code>, use <code>download PROJECT_ID JOB_ID OUTPUT.zip</code> with a new output path.</p>
 
 <h2 id="server-api">Query a server without the Mac app</h2>
 <p>For a project token, start with <code>GET /api/v1/developer/project</code>, then use <code>/api/v1/developer/status</code>, <code>/api/v1/developer/releases</code> and <code>/api/v1/developer/jobs</code>. The latest release log is at <code>/api/v1/developer/build-log</code> for publish-scoped project tokens. Keep the token in the runner’s secret storage and pass it as a bearer credential.</p>

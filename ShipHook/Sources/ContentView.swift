@@ -2,525 +2,532 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum RepositoryPage: String, CaseIterable, Identifiable {
+    case status = "Status"
+    case builds = "Builds & Releases"
+    case configuration = "Settings"
+
+    var id: Self { self }
+    var icon: String {
+        switch self {
+        case .status: "waveform.path"
+        case .builds: "shippingbox"
+        case .configuration: "gearshape"
+        }
+    }
+}
+
+private enum RepositorySettingsPage: String, CaseIterable, Identifiable {
+    case source = "Source"
+    case build = "Build"
+    case signing = "Signing"
+    case publishing = "Publishing"
+    case developer = "Developer Access"
+    case advanced = "Advanced"
+
+    var id: Self { self }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var appState: AppState
-    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var repositoryIconCache = RepositoryIconCache()
     @State private var selectedRepositoryID: String?
+    @State private var lastTargetByProject: [ShipHookXcodeProject: String] = [:]
+    @State private var page: RepositoryPage = .status
+    @State private var settingsPage: RepositorySettingsPage = .source
+    @State private var search = ""
     @State private var showingAddRepositoryWizard = false
     @State private var siblingAppSource: RepositoryConfiguration?
     @State private var repositoryPendingDeletion: RepositoryConfiguration?
+    @State private var publishCandidate: RepositoryConfiguration?
+    @State private var confirmingPublishAll = false
 
     var body: some View {
         NavigationSplitView {
             sidebar
-                .navigationSplitViewColumnWidth(min: 320, ideal: 344)
+                .navigationSplitViewColumnWidth(min: 205, ideal: 235, max: 300)
         } detail: {
             detailContent
         }
-        .frame(minWidth: 1120, minHeight: 720)
-        .overlay(alignment: .bottomTrailing) {
-            if appState.hasUnsavedChanges {
-                Button {
-                    appState.saveConfiguration()
-                } label: {
-                    Label("Save Changes", systemImage: "square.and.arrow.down.fill")
-                        .labelStyle(.titleAndIcon)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
-                }
-                .buttonStyle(GlassActionButtonStyle())
-                .padding(.trailing, 24)
-                .padding(.bottom, 24)
-                .shadow(color: .black.opacity(0.18), radius: 18, y: 10)
-            }
-        }
-        .overlay(alignment: .topTrailing) {
-            if AppBuildChannel.current == .beta {
-                Label("ShipHook Beta", systemImage: "flask.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.regularMaterial, in: Capsule())
-                    .overlay {
-                        Capsule().strokeBorder(.orange.opacity(0.35), lineWidth: 1)
-                    }
-                    .padding(.top, 14)
-                    .padding(.trailing, 14)
-                    .ignoresSafeArea(.container, edges: .top)
-            }
-        }
+        .navigationSplitViewStyle(.balanced)
+        .frame(minWidth: 900, minHeight: 560)
         .sheet(isPresented: $showingAddRepositoryWizard) {
             AddRepositoryWizard(siblingSource: siblingAppSource) { repositories in
                 for repository in repositories {
                     selectedRepositoryID = appState.addRepository(repository)
                 }
+                search = ""
+                page = .status
                 appState.saveConfiguration()
             }
             .environmentObject(appState)
         }
-        .alert("Delete Repository?", isPresented: deleteAlertBinding, presenting: repositoryPendingDeletion) { repository in
-            Button("Delete", role: .destructive) {
-                delete(repository: repository)
-            }
-            Button("Cancel", role: .cancel) {
-                repositoryPendingDeletion = nil
+        .alert("Remove App from ShipHook?", isPresented: deleteAlertBinding, presenting: repositoryPendingDeletion) { repository in
+            Button("Remove App", role: .destructive) { delete(repository: repository) }
+            Button("Cancel", role: .cancel) { repositoryPendingDeletion = nil }
+        } message: { repository in
+            Text("Remove \(repositoryName(repository)) from the build Mac’s configuration?")
+        }
+        .confirmationDialog("Build and Publish?", isPresented: publishDialogBinding, titleVisibility: .visible,
+                            presenting: publishCandidate) { repository in
+            Button("Build & Publish") {
+                page = .status
+                appState.triggerManualPoll(for: repository.id)
             }
         } message: { repository in
-            Text("Remove \(repository.name.isEmpty ? repository.id : repository.name) from ShipHook? This only removes it from ShipHook's config.")
+            Text("\(repositoryName(repository)) will check \(repository.branch) and publish an eligible build to \(repository.githubOnlyReleases == true ? "GitHub" : "GitHub and Sparkle").")
         }
-        .onAppear {
-            if selectedRepositoryID == nil {
-                selectedRepositoryID = appState.configuration.repositories.first?.id
+        .confirmationDialog("Build and Publish All?", isPresented: $confirmingPublishAll, titleVisibility: .visible) {
+            Button("Build & Publish All") { appState.triggerManualPollAll() }
+        } message: {
+            Text("ShipHook will check the configured branches and can publish eligible builds.")
+        }
+        .onAppear { selectAvailableRepository(appState.configuration.repositories) }
+        .onChange(of: appState.configuration.repositories) { _, repositories in selectAvailableRepository(repositories) }
+        .onChange(of: selectedRepositoryID, initial: true) { _, id in
+            if let repository = appState.configuration.repositories.first(where: { $0.id == id }),
+               let project = repository.xcodeProjectGroup {
+                lastTargetByProject[project] = repository.id
             }
-            clearFieldFocus()
-        }
-        .onChange(of: appState.configuration.repositories) { _, repositories in
-            if selectedRepositoryID == nil || !repositories.map(\.id).contains(selectedRepositoryID ?? "") {
-                selectedRepositoryID = repositories.first?.id
-            }
-        }
-        .onChange(of: selectedRepositoryID) { _, _ in
-            clearFieldFocus()
         }
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 12) {
-                Label("Repositories", systemImage: "shippingbox")
-                    .font(.title2.weight(.bold))
-                Spacer()
-                Button {
-                    appState.triggerManualPollAll()
-                } label: {
-                    Label("Check All", systemImage: "arrow.clockwise")
-                        .labelStyle(.titleAndIcon)
-                }
-                .buttonStyle(GlassActionButtonStyle())
-                .controlSize(.small)
-            }
-
+        VStack(alignment: .leading, spacing: 0) {
+            sidebarHeader
+            Divider()
             ScrollView {
-                let repositories = appState.configuration.repositories
-                let groups = Dictionary(grouping: repositories, by: \.xcodeProjectGroup)
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(repositories) { repo in
-                        if let group = repo.xcodeProjectGroup, let apps = groups[group], apps.count > 1 {
-                            if apps.first?.id == repo.id {
-                                Section {
-                                    ForEach(apps) { repositoryRow($0) }
-                                } header: {
-                                    Label(group.name, systemImage: "folder")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                        .help("\(repo.owner)/\(repo.repo) · \(group.path)")
-                                        .accessibilityAddTraits(.isHeader)
-                                }
-                            }
-                        } else {
-                            repositoryRow(repo)
-                        }
-                    }
+                if appState.configuration.repositories.isEmpty {
+                    Text("No apps configured")
+                        .font(.callout).foregroundStyle(.secondary).padding(12)
+                } else if sidebarRepositories.isEmpty {
+                    Text("No matching apps")
+                        .font(.callout).foregroundStyle(.secondary).padding(12)
+                } else {
+                    sidebarList
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
             }
-
-            Button {
-                siblingAppSource = nil
-                showingAddRepositoryWizard = true
-            } label: {
-                Label("Add Repository or App", systemImage: "plus")
-                    .labelStyle(.titleAndIcon)
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(GlassActionButtonStyle())
-            .help("Inspect a checkout and select one or more app schemes")
+            Divider()
+            sidebarActions
         }
-        .padding(18)
-        #if DEBUG && SHIPHOOK_MEDIA
-        .padding(.top, 32)
-        #endif
-        .background(
-            LinearGradient(
-                colors: [Color.white.opacity(0.08), Color.blue.opacity(0.03)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        )
+    }
+
+    private var sidebarHeader: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Apps").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                if AppBuildChannel.current == .beta {
+                    Label("Beta", systemImage: "flask.fill")
+                        .font(.caption.weight(.medium)).foregroundStyle(.orange)
+                }
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField("Filter apps", text: $search)
+                    .textFieldStyle(.plain)
+                if !search.isEmpty {
+                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Clear Filter")
+                }
+            }
+            .font(.callout)
+            .padding(7)
+            .background(.primary.opacity(0.055), in: .rect(cornerRadius: 6))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private var sidebarRepositories: [RepositoryConfiguration] {
+        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return appState.configuration.repositories.filter { repository in
+            term.isEmpty || [repositoryName(repository), "\(repository.owner)/\(repository.repo)", repository.branch,
+                             repository.xcode?.scheme ?? "", repository.xcodeProjectGroup?.name ?? ""]
+                .contains { $0.localizedCaseInsensitiveContains(term) }
+        }
+    }
+
+    private var sidebarList: some View {
+        let matching = sidebarRepositories
+        let visibleGroups = Dictionary(grouping: matching, by: \.xcodeProjectGroup)
+        let allGroups = Dictionary(grouping: appState.configuration.repositories, by: \.xcodeProjectGroup)
+        return LazyVStack(alignment: .leading, spacing: 2) {
+            ForEach(matching) { repository in
+                if let project = repository.xcodeProjectGroup, let matches = visibleGroups[project],
+                   let targets = allGroups[project], targets.count > 1 {
+                    if matches.first?.id == repository.id {
+                        let preferred = matches.first { $0.id == lastTargetByProject[project] }
+                            ?? matches.first { repositoryName($0) == project.name }
+                            ?? repository
+                        repositoryRow(preferred, project: project, targets: targets)
+                    }
+                } else {
+                    repositoryRow(repository)
+                }
+            }
+        }
+        .padding(7)
+    }
+
+    private var sidebarActions: some View {
+        HStack {
+            Button { showAddApp() } label: { Label("Add App", systemImage: "plus") }
+            Spacer()
+            Menu {
+                Button("Check All on GitHub", systemImage: "arrow.clockwise") { appState.triggerRepositoryInspection() }
+                Button("Build & Publish All…", systemImage: "shippingbox") { confirmingPublishAll = true }
+                if let url = dashboardURL {
+                    Divider()
+                    Link(destination: url) { Label("Open Web Dashboard", systemImage: "globe") }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("Server Actions")
+            .help("Server Actions")
+            .disabled(appState.configuration.repositories.isEmpty && dashboardURL == nil)
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func repositoryRow(
+        _ repository: RepositoryConfiguration, project: ShipHookXcodeProject? = nil, targets: [RepositoryConfiguration] = []
+    ) -> some View {
+        let selected = selectedRepositoryID == repository.id || targets.contains { $0.id == selectedRepositoryID }
+        let activeTarget = targets.first { appState.isRepositoryBusy($0.id) }
+            ?? targets.first { appState.repoStates[$0.id]?.activity == .failed }
+            ?? repository
+        let state = appState.repoStates[activeTarget.id] ?? .initial(id: activeTarget.id)
+        let status = RepositoryDisplayStatus(activeTarget, state: state)
+        let iconTarget = targets.first { repositoryName($0) == project?.name } ?? repository
+        return Button {
+            selectedRepositoryID = repository.id
+        } label: {
+            HStack(spacing: 8) {
+                Image(nsImage: repositoryIconCache.icon(for: iconTarget))
+                    .resizable().frame(width: 26, height: 26).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(project?.name ?? repositoryName(repository)).font(.subheadline.weight(selected ? .semibold : .medium))
+                        .foregroundStyle(.primary).lineLimit(1)
+                    Text(project == nil ? repository.branch : "\(targets.count) targets")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: status.icon)
+                    .font(.caption.weight(.medium)).foregroundStyle(status.tint)
+                    .help(status.label)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 7).padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? Color.accentColor.opacity(0.16) : Color.clear, in: .rect(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityValue(status.label)
+        .help("\(repositoryName(activeTarget)) · \(activeTarget.branch)\n\(state.summary)")
+        .contextMenu {
+            Button("Add App from This Checkout…", systemImage: "plus.app") { showAddApp(from: repository) }
+                .disabled(repository.localCheckoutPath.isEmpty)
+        }
     }
 
     @ViewBuilder
     private var detailContent: some View {
-        if let repositoryIndex = selectedRepositoryIndex {
-            let repositoryBinding = $appState.configuration.repositories[repositoryIndex]
-            let repository = repositoryBinding.wrappedValue
-            let runtimeState = appState.repoStates[repository.id] ?? .initial(id: repository.id)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    RepositoryEditor(
-                        repository: repositoryBinding,
-                        runtimeState: runtimeState,
-                        onResetBuildState: {
-                            appState.resetBuildState(for: repository.id)
-                        },
-                        onDeleteRequested: {
-                            repositoryPendingDeletion = repository
-                        }
-                    )
+        if let id = selectedRepositoryID,
+           let repository = appState.configuration.repositories.first(where: { $0.id == id }) {
+            let binding = repositoryBinding(for: repository)
+            let state = appState.repoStates[id] ?? .initial(id: id)
+            VStack(spacing: 0) {
+                repositoryHeader(binding, state: state)
+                Divider()
+                pageNavigation
+                Divider()
+                if page == .configuration {
+                    settingsNavigation
+                    Divider()
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 20)
-                .padding(.bottom, 20)
+                RepositoryEditor(repository: binding, runtimeState: state, page: page, settingsPage: settingsPage,
+                                 onOpenSettings: { destination in
+                                     settingsPage = destination
+                                     page = .configuration
+                                 },
+                                 onResetBuildState: { appState.resetBuildState(for: id) },
+                                 onDeleteRequested: { repositoryPendingDeletion = repository })
+                    .id(id)
+                ServerConfigurationFooter()
             }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                stickyHeader(for: repositoryBinding)
-                    #if DEBUG && SHIPHOOK_MEDIA
-                    .padding(.top, 32)
-                    #endif
-            }
-            .background(
-                ZStack {
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.08), Color.cyan.opacity(0.04)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    Rectangle()
-                        .fill(.ultraThinMaterial.opacity(0.72))
-                    RadialGradient(
-                        colors: [Color.cyan.opacity(0.18), Color.clear],
-                        center: .topTrailing,
-                        startRadius: 10,
-                        endRadius: 420
-                    )
-                }
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 0, style: .continuous)
-                    .strokeBorder(.white.opacity(0.06))
-            }
+            .background(Color(nsColor: .windowBackgroundColor))
         } else {
-            ContentUnavailableView(
-                "No Repository Selected",
-                systemImage: "tray.full",
-                description: Text("Add a repository or select one from the sidebar to configure polling, build, and publishing.")
-            )
+            VStack(spacing: 0) {
+                ContentUnavailableView {
+                    Label("No Apps Configured", systemImage: "shippingbox")
+                } description: {
+                    Text("Choose a local checkout to add an app to this build Mac.")
+                } actions: {
+                    Button("Add App…") { showAddApp() }.buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ServerConfigurationFooter()
+            }
         }
     }
 
-    private func repositoryRow(_ repo: RepositoryConfiguration) -> some View {
-        let state = appState.repoStates[repo.id] ?? .initial(id: repo.id)
-        let isSelected = selectedRepositoryID == repo.id
-        let isDisabled = repo.releaseMode == .automated && !repo.isEnabled
-        let isManualIdle = repo.releaseMode == .manual && state.activity == .idle
-        let statusColor = isDisabled ? pausedAccentColor : (isManualIdle ? .secondary : color(for: state.activity))
-        let statusSymbol = isDisabled ? "pause.circle.fill" : (isManualIdle ? "checkmark.circle.fill" : repositoryStatusSymbol(for: state.activity))
-        let latestVersion = appState.displayedVersion(for: repo)
-        let latestBuild = appState.latestBuildRecord(for: repo.id)
-        let channel = state.releaseChannel ?? latestBuild?.releaseChannel
+    private func repositoryBinding(for repository: RepositoryConfiguration) -> Binding<RepositoryConfiguration> {
+        Binding(
+            get: { appState.configuration.repositories.first { $0.id == repository.id } ?? repository },
+            set: { value in
+                guard let index = appState.configuration.repositories.firstIndex(where: { $0.id == repository.id }) else { return }
+                appState.configuration.repositories[index] = value
+            }
+        )
+    }
 
-        return Button {
-            selectedRepositoryID = repo.id
+    private func repositoryHeader(_ binding: Binding<RepositoryConfiguration>, state: RepositoryRuntimeState) -> some View {
+        let repository = binding.wrappedValue
+        let status = RepositoryDisplayStatus(repository, state: state)
+        let project = repository.xcodeProjectGroup
+        let targets = project.map { group in
+            appState.configuration.repositories.filter { $0.xcodeProjectGroup == group }
+        } ?? []
+        return HStack(spacing: 11) {
+            Image(nsImage: repositoryIconCache.icon(for: repository))
+                .resizable().frame(width: 38, height: 38).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(targets.count > 1 ? project?.name ?? repositoryName(repository) : repositoryName(repository))
+                    .font(.title2.weight(.semibold)).lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 6) {
+                    if targets.count > 1 {
+                        ShipHookTargetPicker(current: targetOption(repository), targets: targets.map(targetOption)) {
+                            selectedRepositoryID = $0
+                        }
+                    } else {
+                        Text("\(repository.owner)/\(repository.repo)")
+                    }
+                    Image(systemName: "arrow.triangle.branch").accessibilityHidden(true)
+                    Text(repository.branch)
+                    Text("· \(status.mode)")
+                }
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            repositoryActions(binding, status: status)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+    }
+
+    private func targetOption(_ repository: RepositoryConfiguration) -> ShipHookTargetPicker.Target {
+        .init(id: repository.id, name: repositoryName(repository), scheme: repository.xcode?.scheme, branch: repository.branch)
+    }
+
+    private func repositoryActions(_ binding: Binding<RepositoryConfiguration>, status: RepositoryDisplayStatus) -> some View {
+        let repository = binding.wrappedValue
+        let busy = appState.isRepositoryBusy(repository.id)
+        return HStack(spacing: 7) {
+            Button {
+                page = .status
+                appState.triggerRepositoryInspection(for: repository.id)
+            } label: {
+                Label("Check GitHub", systemImage: "arrow.clockwise")
+            }
+            .disabled(busy)
+            .help("Check the source branch without starting a build")
+            Button {
+                publishCandidate = repository
+            } label: {
+                Label("Build & Publish…", systemImage: "shippingbox")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(busy || status.isPaused)
+            .help(status.isPaused ? "Resume monitoring before publishing" : "Check for an eligible build and publish a release")
+            repositoryActionsMenu(binding, status: status)
+        }
+        .controlSize(.small)
+    }
+
+    private func repositoryActionsMenu(_ binding: Binding<RepositoryConfiguration>, status: RepositoryDisplayStatus) -> some View {
+        let repository = binding.wrappedValue
+        return Menu {
+            if let project = repository.xcodeProjectGroup,
+               appState.configuration.repositories.filter({ $0.xcodeProjectGroup == project }).count > 1 {
+                Button("Check All Targets on GitHub", systemImage: "arrow.clockwise") {
+                    page = .status
+                    appState.triggerRepositoryInspection(in: project)
+                }
+            }
+            if repository.releaseMode == .automated {
+                Button(status.isPaused ? "Resume Monitoring" : "Pause Monitoring", systemImage: status.isPaused ? "play" : "pause") {
+                    binding.wrappedValue.isEnabled.toggle()
+                    appState.saveConfiguration()
+                }
+            }
+            Button("Add App from This Checkout…", systemImage: "plus.app") { showAddApp(from: repository) }
+                .disabled(repository.localCheckoutPath.isEmpty)
+            Button("Open Checkout in Finder", systemImage: "folder") {
+                let path = (repository.localCheckoutPath as NSString).expandingTildeInPath
+                NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
+            }
+            .disabled(repository.localCheckoutPath.isEmpty)
+            if let url = githubURL(for: repository) {
+                Link(destination: url) { Label("Open on GitHub", systemImage: "arrow.up.right.square") }
+            }
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(nsImage: repositoryIcon(for: repo))
-                        .resizable()
-                        .frame(width: 38, height: 38)
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 8) {
-                            Text(repo.name.isEmpty ? repo.id : repo.name)
-                                .font(.headline)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            if let latestVersion, !latestVersion.isEmpty {
-                                Text("v\(latestVersion)")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(.thinMaterial, in: Capsule())
-                            }
-                            if channel == .beta {
-                                Label("Beta", systemImage: "flask.fill")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .foregroundStyle(.orange)
-                                    .background(.orange.opacity(0.16), in: Capsule())
-                            }
-                        }
-
-                        Text("\(repo.owner)/\(repo.repo) @ \(repo.branch)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 0)
-                }
-
-                HStack(alignment: .center, spacing: 8) {
-                    HStack(spacing: 6) {
-                        if state.activity == .building && !isDisabled {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(statusColor)
-                        } else {
-                            Image(systemName: statusSymbol)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(statusColor)
-                        }
-                        Text(isDisabled ? "Paused" : phaseBadgeLabel(for: state.buildPhase))
-                            .font(.caption.weight(.semibold))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(statusColor.opacity(0.14), in: Capsule())
-
-                    Text(state.summary)
-                        .lineLimit(2)
-                        .foregroundStyle(statusColor)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    Spacer(minLength: 0)
-                }
-                .font(.caption)
-
-                if state.activity == .building && !isDisabled {
-                    let progress = phaseProgress(for: state.buildPhase, detail: state.buildDetail)
-                    VStack(alignment: .leading, spacing: 4) {
-                        ProgressView(value: progress.current, total: progress.total)
-                            .tint(statusColor)
-                        Text("Step \(Int(progress.current)) of \(Int(progress.total)) - \(progress.label)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .padding(12)
-            .background {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(isSelected ? AnyShapeStyle(.regularMaterial) : AnyShapeStyle(.thinMaterial.opacity(0.45)))
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(isSelected ? .white.opacity(0.34) : .white.opacity(0.08), lineWidth: 1)
-            }
-            .shadow(color: isSelected ? .black.opacity(0.12) : .clear, radius: 16, x: 0, y: 8)
+            Image(systemName: "ellipsis.circle")
         }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button("Add App from This Checkout…", systemImage: "plus.app") { addSiblingApp(of: repo) }
-                .disabled(repo.localCheckoutPath.isEmpty)
-        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel("App Actions").help("App Actions")
     }
 
-    private func addSiblingApp(of repository: RepositoryConfiguration) {
+    private var pageNavigation: some View {
+        HStack(spacing: 4) {
+            ForEach(RepositoryPage.allCases) { item in
+                Button { page = item } label: {
+                    Label(item.rawValue, systemImage: item.icon)
+                        .font(.subheadline.weight(page == item ? .semibold : .regular))
+                        .foregroundStyle(page == item ? Color.primary : Color.secondary)
+                        .padding(.horizontal, 9).padding(.vertical, 6)
+                        .background(page == item ? Color.accentColor.opacity(0.13) : Color.clear, in: .rect(cornerRadius: 5))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(page == item ? .isSelected : [])
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 5)
+    }
+
+    private var settingsNavigation: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 4) {
+                ForEach(RepositorySettingsPage.allCases) { item in
+                    Button { settingsPage = item } label: {
+                        Text(item.rawValue)
+                            .font(.caption.weight(settingsPage == item ? .semibold : .regular))
+                            .foregroundStyle(settingsPage == item ? Color.accentColor : Color.secondary)
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(settingsPage == item ? Color.accentColor.opacity(0.10) : Color.clear, in: .rect(cornerRadius: 5))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(settingsPage == item ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 4)
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    private var dashboardURL: URL? { appState.webDashboardURLString.flatMap(URL.init(string:)) }
+
+    private func githubURL(for repository: RepositoryConfiguration) -> URL? {
+        guard !repository.owner.isEmpty, !repository.repo.isEmpty else { return nil }
+        return URL(string: "https://github.com")?.appendingPathComponent(repository.owner).appendingPathComponent(repository.repo)
+    }
+
+    private func showAddApp(from repository: RepositoryConfiguration? = nil) {
         siblingAppSource = repository
         showingAddRepositoryWizard = true
     }
 
-    private func stickyHeader(for repository: Binding<RepositoryConfiguration>) -> some View {
-        let value = repository.wrappedValue
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 14) {
-                Image(nsImage: repositoryIcon(for: value))
-                    .resizable()
-                    .frame(width: 56, height: 56)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(value.name.isEmpty ? value.id : value.name)
-                        .font(.system(size: 30, weight: .bold, design: .rounded))
-                    Text("\(value.owner)/\(value.repo) @ \(value.branch)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-
-                headerIconButton(
-                    systemImage: "arrow.clockwise",
-                    accessibilityLabel: "Check now"
-                ) {
-                    appState.triggerManualPoll(for: value.id)
-                }
-                headerIconButton(systemImage: "plus.app", accessibilityLabel: "Add App from This Checkout") {
-                    addSiblingApp(of: value)
-                }
-                .disabled(value.localCheckoutPath.isEmpty)
-
-                if value.releaseMode == .automated {
-                    headerIconButton(
-                        systemImage: value.isEnabled ? "pause.circle" : "play.circle",
-                        accessibilityLabel: value.isEnabled ? "Pause repository" : "Resume repository"
-                    ) {
-                        repository.wrappedValue.isEnabled.toggle()
-                        appState.saveConfiguration()
-                    }
-                }
-
-                Spacer()
-            }
-
-            if let error = appState.lastGlobalError {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-            }
+    private func selectAvailableRepository(_ repositories: [RepositoryConfiguration]) {
+        if !repositories.contains(where: { $0.id == selectedRepositoryID }) {
+            selectedRepositoryID = repositories.first?.id
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 12)
-        .padding(.bottom, 14)
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(.white.opacity(0.08))
-                .frame(height: 1)
-        }
-    }
-
-    private func headerIconButton(systemImage: String, accessibilityLabel: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.title3)
-                .frame(width: 30, height: 30)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(6)
-        .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(.white.opacity(0.16))
-        }
-        .accessibilityLabel(Text(accessibilityLabel))
-    }
-
-    private func compactField(title: String, symbol: String, text: Binding<String>, prompt: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: symbol)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            TextField(prompt, text: text)
-                .textFieldStyle(.roundedBorder)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func color(for activity: RepositoryActivity) -> Color {
-        switch activity {
-        case .idle:
-            return .secondary
-        case .polling:
-            return .cyan
-        case .building:
-            return .blue
-        case .succeeded:
-            return .green
-        case .failed:
-            return .red
-        }
-    }
-
-    private var pausedAccentColor: Color {
-        .orange
-    }
-
-    private func repositoryIcon(for repository: RepositoryConfiguration) -> NSImage {
-        repositoryIconCache.icon(for: repository)
-    }
-
-    private func phaseBadgeLabel(for phase: RepositoryBuildPhase) -> String {
-        switch phase {
-        case .idle:
-            return "Idle"
-        case .queued:
-            return "Queued"
-        case .syncing:
-            return "Syncing"
-        case .planningRelease:
-            return "Planning"
-        case .building:
-            return "Building"
-        case .archiving:
-            return "Archiving"
-        case .signing:
-            return "Signing"
-        case .notarizing:
-            return ShipHookLocale.notarising
-        case .publishing:
-            return "Publishing"
-        }
-    }
-
-    private func phaseProgress(for phase: RepositoryBuildPhase, detail: String?) -> (current: Double, total: Double, label: String) {
-        switch phase {
-        case .idle:
-            return (0, 5, "Idle")
-        case .queued:
-            return (0, 5, "Queued")
-        case .syncing:
-            return (1, 5, "Syncing")
-        case .planningRelease:
-            return (2, 7, "Planning")
-        case .building:
-            return (3, 7, detail ?? "Building")
-        case .archiving:
-            return (4, 7, detail ?? "Archiving")
-        case .signing:
-            return (5, 7, detail ?? "Signing")
-        case .notarizing:
-            return (6, 7, detail ?? ShipHookLocale.notarising)
-        case .publishing:
-            return (7, 7, detail ?? "Publishing")
-        }
-    }
-
-    private var selectedRepositoryIndex: Int? {
-        guard let selectedRepositoryID else { return nil }
-        return appState.configuration.repositories.firstIndex(where: { $0.id == selectedRepositoryID })
-    }
-
-    private func optionalStringBinding(_ binding: Binding<String?>) -> Binding<String> {
-        Binding(
-            get: { binding.wrappedValue ?? "" },
-            set: { binding.wrappedValue = $0.isEmpty ? nil : $0 }
-        )
     }
 
     private var deleteAlertBinding: Binding<Bool> {
-        Binding(
-            get: { repositoryPendingDeletion != nil },
-            set: { newValue in
-                if !newValue {
-                    repositoryPendingDeletion = nil
-                }
-            }
-        )
+        Binding(get: { repositoryPendingDeletion != nil }, set: { if !$0 { repositoryPendingDeletion = nil } })
+    }
+
+    private var publishDialogBinding: Binding<Bool> {
+        Binding(get: { publishCandidate != nil }, set: { if !$0 { publishCandidate = nil } })
     }
 
     private func delete(repository: RepositoryConfiguration) {
-        guard let index = appState.configuration.repositories.firstIndex(where: { $0.id == repository.id }) else {
-            repositoryPendingDeletion = nil
-            return
-        }
+        guard let index = appState.configuration.repositories.firstIndex(where: { $0.id == repository.id }) else { return }
         appState.removeRepositories(atOffsets: IndexSet(integer: index))
-        if selectedRepositoryID == repository.id {
-            selectedRepositoryID = appState.configuration.repositories.first?.id
-        }
         appState.saveConfiguration()
         repositoryPendingDeletion = nil
     }
+}
 
-    private func clearFieldFocus() {
-        DispatchQueue.main.async {
-            NSApp.keyWindow?.makeFirstResponder(nil)
+struct ServerConfigurationFooter: View {
+    @EnvironmentObject private var appState: AppState
+
+    var body: some View {
+        if appState.hasUnsavedChanges || appState.lastGlobalError != nil {
+            Divider()
+            HStack(spacing: 10) {
+                if let error = appState.lastGlobalError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red).textSelection(.enabled).lineLimit(2).help(error)
+                } else {
+                    Label("Unsaved configuration changes", systemImage: "circle.dotted").foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if appState.hasUnsavedChanges {
+                    Button("Save Changes") { appState.saveConfiguration() }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut("s", modifiers: .command)
+                }
+            }
+            .font(.callout).controlSize(.small)
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .background(Color(nsColor: .controlBackgroundColor))
         }
+    }
+}
+
+private func repositoryName(_ repository: RepositoryConfiguration) -> String {
+    repository.name.isEmpty ? repository.id : repository.name
+}
+
+private struct RepositoryDisplayStatus {
+    let mode: String
+    let isPaused: Bool
+    let label: String
+    let icon: String
+    let tint: Color
+
+    init(_ repository: RepositoryConfiguration, state: RepositoryRuntimeState) {
+        isPaused = repository.releaseMode == .automated && !repository.isEnabled
+        mode = repository.releaseMode == .manual ? "Manual releases" : (isPaused ? "Paused" : "Monitoring")
+        if isPaused && state.activity != .polling && state.activity != .building {
+            (label, icon, tint) = ("Paused", "pause.circle.fill", .orange)
+            return
+        }
+        switch state.activity {
+        case .polling:
+            (label, icon, tint) = ("Checking GitHub", "arrow.clockwise.circle", .blue)
+        case .building:
+            (label, icon, tint) = state.buildPhase == .queued
+                ? ("Queued", "clock", .blue) : ("Building", "gearshape.2.fill", .blue)
+        case .succeeded:
+            (label, icon, tint) = ("Published", "checkmark.circle.fill", .green)
+        case .failed:
+            (label, icon, tint) = ("Failed", "exclamationmark.circle.fill", .red)
+        case .idle:
+            (label, icon, tint) = (mode, repository.releaseMode == .manual ? "hand.raised" : "circle.fill", .secondary)
+        }
+    }
+}
+
+extension View {
+    func serverSection() -> some View {
+        self
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(13)
+            .background(.primary.opacity(0.032), in: .rect(cornerRadius: 7))
     }
 }
 
@@ -574,44 +581,55 @@ private struct AddRepositoryWizard: View {
     @State private var selectedDevelopmentTeam = ""
     @State private var codeSignStyle: SigningConfiguration.CodeSignStyle = .automatic
     @State private var notarizationProfile = ""
-    @State private var statusMessage = "Point ShipHook at a local checkout. It will inspect the repo, detect Xcode settings, and generate build/archive/publish defaults."
+    @State private var statusMessage = ""
+    @State private var showPublishingOptions = false
+    @State private var previewTask: Task<Void, Never>?
+    @State private var previewMessage: String?
     @State private var errorMessage: String?
     @State private var xcodeSetupError: XcodeTools.SetupError?
     @State private var isInspecting = false
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            Text(siblingSource == nil ? "Add App" : "Add App from This Checkout")
+                .font(.title2.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 18).padding(.vertical, 12)
+            Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    Text(siblingSource == nil ? "Add Repository or App" : "Add App from This Checkout")
-                        .font(.largeTitle.bold())
-
-                    instructionPanel
+                VStack(alignment: .leading, spacing: 11) {
                     sourcePanel
-                    inspectionPanel
                     if let inspection {
                         reviewPanel(inspection: inspection)
                         releasePanel
                         signingPanel
                     }
                 }
-                .padding(24)
+                .padding(14)
             }
-            .frame(minWidth: 760, minHeight: 680)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
+            Divider()
+            HStack {
+                if !selectedSchemes.isEmpty {
+                    Text("\(selectedSchemes.count) selected")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(selectedSchemes.count > 1 ? "Add \(selectedSchemes.count) Apps" : "Add App") {
-                        addRepository()
-                    }
-                    .disabled(isInspecting || inspection == nil || selectedSchemes.isEmpty)
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(selectedSchemes.count > 1 ? "Add \(selectedSchemes.count) Apps" : "Add App") {
+                    addRepository()
                 }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(isInspecting || inspection == nil || selectedSchemes.isEmpty)
             }
+            .padding(.horizontal, 18).padding(.vertical, 10)
         }
+        .frame(width: 685, height: 540)
+        .onDisappear { previewTask?.cancel() }
+        .onChange(of: appcastURL) { clearVersionCheck() }
+        .onChange(of: feedBranch) { clearVersionCheck() }
+        .onChange(of: sourceBranches) { clearVersionCheck() }
         .task {
             guard let siblingSource, localCheckoutPath.isEmpty else { return }
             localCheckoutPath = siblingSource.localCheckoutPath
@@ -624,109 +642,77 @@ private struct AddRepositoryWizard: View {
         }
     }
 
-    private var instructionPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("What ShipHook Will Automate")
-                .font(.title3.bold())
-            Text("1. Poll GitHub for new pushes.\n2. Fetch and check out the new commit in your local repo.\n3. Run `xcodebuild archive` with inferred workspace/project and scheme.\n4. Use the archived signed app directly for Sparkle publishing.\n5. Generate or update the appcast and GitHub release asset.")
-            Text("What you still need to do in the target app:")
-                .font(.headline)
-            Text("Configure the target Xcode project for macOS release signing, ideally with Developer ID Application signing already working in Xcode. ShipHook can drive the build, but it cannot invent valid signing identities for another project.")
-                .foregroundStyle(.secondary)
-            Text("GitHub token guidance: for public repos this is optional, though recommended to avoid rate limits. For private repos it is required. By default ShipHook looks for a token in `GITHUB_TOKEN`.")
-                .foregroundStyle(.secondary)
-        }
-        .glassSection()
-    }
-
     private var sourcePanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Step 1: Local Checkout")
-                .font(.title3.bold())
+        VStack(alignment: .leading, spacing: 9) {
+            Label("Choose a Local Checkout", systemImage: "folder").font(.headline)
             HStack(alignment: .bottom) {
-                labeledField("Local Checkout Path", text: $localCheckoutPath)
+                labeledField("Checkout Folder", text: $localCheckoutPath)
+                    .onSubmit { if !localCheckoutPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { inspectCheckout() } }
                 Button("Browse…") {
                     if let chosen = chooseCheckoutFolder(startingAt: localCheckoutPath) {
                         localCheckoutPath = chosen
                         inspectCheckout()
                     }
                 }
+                Button(inspection == nil ? "Inspect" : "Inspect Again", action: inspectCheckout)
+                    .disabled(localCheckoutPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .disabled(isInspecting)
             .onChange(of: localCheckoutPath) { _, path in
                 if inspectedCheckoutPath != path {
                     inspection = nil
                     selectedSchemes = []
-                    releaseInspection = nil
+                    clearVersionCheck()
                     errorMessage = nil
                     xcodeSetupError = nil
+                    statusMessage = ""
                 }
             }
-            Text("Use an existing local clone. ShipHook will inspect this folder and infer owner/repo, branch, Xcode workspace/project, shared schemes, release notes path, archive path, artifact path, and publish command.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text("If the repo is private, make sure ShipHook has access to your GitHub token before you rely on polling.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            DisclosureGroup("Fallback values (only used if git metadata is missing)") {
-                VStack(alignment: .leading, spacing: 12) {
-                    labeledField("Owner", text: $fallbackOwner)
-                    labeledField("Repo", text: $fallbackRepo)
-                    labeledField("Branch", text: $fallbackBranch)
+            if isInspecting {
+                ProgressView(statusMessage).controlSize(.small)
+            } else if let errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.red).textSelection(.enabled)
+            } else if !statusMessage.isEmpty {
+                Text(statusMessage).font(.caption).foregroundStyle(.secondary)
+            }
+            if let xcodeSetupError { xcodeRecoveryActions(xcodeSetupError) }
+            if inspection?.owner == nil || inspection?.repo == nil || inspection?.branch == nil || inspection?.branch == "HEAD" {
+                DisclosureGroup("GitHub Details and Fallback Branch") {
+                    HStack(alignment: .top, spacing: 10) {
+                        labeledField("Owner", text: $fallbackOwner)
+                        labeledField("Repository", text: $fallbackRepo)
+                        labeledField("Branch", text: $fallbackBranch)
+                    }
+                    .padding(.top, 7)
                 }
-                .padding(.top, 8)
             }
         }
-        .glassSection()
+        .serverSection()
     }
 
-    private var inspectionPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Step 2: Inspect Project")
-                    .font(.title3.bold())
-                Spacer()
-                Button(isInspecting ? "Inspecting…" : (xcodeSetupError == nil ? "Inspect Checkout" : "Retry Inspection")) {
-                    inspectCheckout()
-                }
-                .disabled(localCheckoutPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isInspecting)
-            }
-
-            Text(statusMessage)
-                .foregroundStyle(.secondary)
-
-            if let errorMessage {
-                Text(errorMessage)
-                    .foregroundStyle(.red)
-            }
-            if let xcodeSetupError {
-                HStack {
-                    switch xcodeSetupError {
-                    case .missingXcode:
-                        Button("Install Xcode…", action: openXcodeInstaller)
-                            .buttonStyle(.borderedProminent)
-                    case let .firstLaunchRequired(installation):
-                        Button("Open Xcode…") {
-                            if !NSWorkspace.shared.open(installation.applicationURL) {
-                                errorMessage = "Could not open this Xcode installation."
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                    case .invalidInstallation, .invalidOverride:
-                        EmptyView()
+    private func xcodeRecoveryActions(_ error: XcodeTools.SetupError) -> some View {
+        HStack {
+            switch error {
+            case .missingXcode:
+                Button("Install Xcode…", action: openXcodeInstaller).buttonStyle(.borderedProminent)
+            case let .firstLaunchRequired(installation):
+                Button("Open Xcode…") {
+                    if !NSWorkspace.shared.open(installation.applicationURL) {
+                        errorMessage = "Could not open this Xcode installation."
                     }
-                    Button("Choose Xcode…", action: chooseXcode)
                 }
+                .buttonStyle(.borderedProminent)
+            case .invalidInstallation, .invalidOverride:
+                EmptyView()
             }
+            Button("Choose Xcode…", action: chooseXcode)
         }
-        .glassSection()
     }
 
     private func reviewPanel(inspection: ProjectInspectionResult) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Step 3: Select Apps")
-                .font(.title3.bold())
+            Label("Apps to Add", systemImage: "app.badge").font(.headline)
             Text("Select a shared Xcode scheme for each app you want to release.")
                 .foregroundStyle(.secondary)
             ForEach(inspection.schemes, id: \.self) { scheme in
@@ -769,51 +755,47 @@ private struct AddRepositoryWizard: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .glassSection()
+        .serverSection()
     }
 
     private var releasePanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Step 4: Sparkle Updates")
-                .font(.title3.bold())
-
-            labeledField("Appcast Publishing Branch (optional)", text: $feedBranch)
-            Text("Use the branch that serves the /docs folder on GitHub Pages. If left blank, ShipHook uses the existing app’s publishing branch, or the source branch for a new repository.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            if let configurations = try? proposedRepositories(), !configurations.isEmpty {
-                ForEach(configurations, id: \.releaseTagPrefix) { app in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(app.name).font(.headline)
-                        if app.releaseMode == .manual {
-                            Label("Manual Releases", systemImage: "hand.raised").font(.caption).foregroundStyle(.secondary)
-                        }
-                        summaryRow("GitHub Release Tag", value: app.releaseTagPrefix + "<version>")
-                        summaryRow("GitHub Pages Source", value: "\(app.publishingBranch) / \(app.feedDirectory)/appcast.xml")
-                        if configurations.count > 1, let feedURL = app.sparkle?.appcastURL {
-                            summaryRow("Sparkle Feed", value: feedURL)
-                        }
+        DisclosureGroup(isExpanded: $showPublishingOptions) {
+            VStack(alignment: .leading, spacing: 9) {
+                labeledField("Appcast Publishing Branch (optional)", text: $feedBranch)
+                Text("Leave blank to use the source branch or an existing app’s publishing branch.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let configurations = try? proposedRepositories() {
+                    ForEach(configurations, id: \.releaseTagPrefix) { app in
+                        summaryRow(app.name, value: "\(app.releaseTagPrefix)<version> · \(app.publishingBranch)")
                     }
                 }
+                if selectedSchemes.count == 1 {
+                    labeledField("Appcast URL", text: $appcastURL)
+                    Button("Check Current Versions", action: checkCurrentVersions)
+                        .disabled(previewTask != nil)
+                }
+                Toggle("Auto-increment build number when needed", isOn: $autoIncrementBuild)
+                if let previewMessage {
+                    Text(previewMessage).font(.caption).foregroundStyle(.secondary)
+                }
+                if let releaseInspection {
+                    summaryRow("Project", value: "\(releaseInspection.projectVersion.marketingVersion) (\(releaseInspection.projectVersion.buildVersion))")
+                    summaryRow("Xcode Bundle ID", value: releaseInspection.projectBundleIdentifier ?? "Not set")
+                    summaryRow("Latest Appcast Item", value: releaseInspection.latestAppcastItem.map {
+                        "\($0.marketingVersion ?? "Unknown") (\($0.buildVersion))"
+                    } ?? "No appcast item found")
+                }
             }
-            if selectedSchemes.count == 1 {
-                labeledField("Appcast URL", text: $appcastURL)
-            }
-            Toggle("Auto-increment build number when needed", isOn: $autoIncrementBuild)
-
-            if let releaseInspection {
-                summaryRow("Project Version", value: "\(releaseInspection.projectVersion.marketingVersion) (\(releaseInspection.projectVersion.buildVersion))")
-                summaryRow("Xcode Bundle ID", value: releaseInspection.projectBundleIdentifier ?? "Not set")
-                summaryRow("Latest Appcast Item", value: releaseInspection.latestAppcastItem.map { "\($0.marketingVersion ?? "Unknown") (\($0.buildVersion))" } ?? "No appcast item found")
-            }
+            .padding(.top, 8)
+        } label: {
+            Label("Publishing Options", systemImage: "shippingbox").font(.headline)
         }
-        .glassSection()
+        .serverSection()
     }
 
     private var signingPanel: some View {
         SigningOverridesEditor(
-            title: "Step 5: Signing",
+            title: "Signing & Notarization",
             signing: signingConfigurationBinding,
             identities: appState.availableSigningIdentities,
             notarizationProfiles: appState.availableNotarizationProfiles,
@@ -844,12 +826,17 @@ private struct AddRepositoryWizard: View {
                 selectedSchemes = Set(defaultScheme.map { [$0] } ?? [])
                 refreshReleasePreview()
                 if siblingSource?.signing == nil { applyRecommendedSigningIdentityIfNeeded() }
-                statusMessage = available.isEmpty ? "All detected app schemes are already configured on this branch."
-                    : "Select the app schemes to build from this checkout."
+                if result.schemes.isEmpty {
+                    statusMessage = "No shared macOS app schemes found."
+                } else if available.isEmpty {
+                    statusMessage = "All detected app schemes are already configured on this branch."
+                } else {
+                    statusMessage = "Select the app schemes to build from this checkout."
+                }
             } catch {
                 inspection = nil
                 selectedSchemes = []
-                releaseInspection = nil
+                clearVersionCheck()
                 xcodeSetupError = error as? XcodeTools.SetupError
                 errorMessage = error.localizedDescription
                 statusMessage = xcodeSetupError == nil
@@ -885,11 +872,37 @@ private struct AddRepositoryWizard: View {
     }
 
     private func refreshReleasePreview() {
-        releaseInspection = nil
+        clearVersionCheck()
         appcastURL = ""
         guard selectedSchemes.count == 1, let repository = (try? proposedRepositories())?.first else { return }
         appcastURL = repository.sparkle?.appcastURL ?? ""
-        releaseInspection = try? appState.inspectReleaseState(for: repository)
+    }
+
+    private func clearVersionCheck() {
+        previewTask?.cancel()
+        previewTask = nil
+        previewMessage = nil
+        releaseInspection = nil
+    }
+
+    private func checkCurrentVersions() {
+        guard selectedSchemes.count == 1, var repository = (try? proposedRepositories())?.first else { return }
+        let url = appcastURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !url.isEmpty { repository.sparkle?.appcastURL = url }
+        releaseInspection = nil
+        previewMessage = "Checking Xcode and the appcast…"
+        previewTask = Task {
+            do {
+                let preview = try await appState.inspectReleaseStateInBackground(for: repository)
+                guard !Task.isCancelled else { return }
+                releaseInspection = preview
+                previewMessage = preview == nil ? "Version information is unavailable." : nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                previewMessage = error.localizedDescription
+            }
+            previewTask = nil
+        }
     }
 
     private func proposedRepositories() throws -> [RepositoryConfiguration] {
@@ -1022,176 +1035,31 @@ private struct SigningOverridesEditor: View {
     let identities: [SigningIdentity]
     let notarizationProfiles: [String]
     let onRefreshIdentities: () -> Void
+    var alwaysExpanded = false
     @State private var showingNotaryProfileSheet = false
     @State private var notaryStatusMessage: String?
     @State private var notaryStatusIsError = false
     @State private var showSigningConfiguration = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label(title, systemImage: "checkmark.shield")
-                    .font(.title3.bold())
-                Spacer()
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        showSigningConfiguration.toggle()
-                    }
+        VStack(alignment: .leading, spacing: 9) {
+            if alwaysExpanded {
+                Label(title, systemImage: "checkmark.shield").font(.headline)
+                signingOptions
+            } else {
+                DisclosureGroup(isExpanded: $showSigningConfiguration) {
+                    signingOptions.padding(.top, 8)
                 } label: {
-                    Label(showSigningConfiguration ? "Done" : "Configure", systemImage: showSigningConfiguration ? "checkmark.circle.fill" : "gearshape.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(showSigningConfiguration ? .green : .secondary)
+                    Label(title, systemImage: "checkmark.shield").font(.headline)
                 }
-                .buttonStyle(.plain)
-            }
-
-            ZStack {
-                if showSigningConfiguration {
-                    VStack(alignment: .leading, spacing: 12) {
-                        GlassSegmentedControl(
-                            selection: $signing.codeSignStyle,
-                            options: [
-                                (SigningConfiguration.CodeSignStyle.automatic, "Automatic"),
-                                (SigningConfiguration.CodeSignStyle.manual, "Manual")
-                            ]
-                        )
-
-                        if signing.codeSignStyle == .automatic {
-                            Text("Automatic is best when the target app already archives correctly in Xcode.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("Manual signing is for projects that do not already archive with correct release signing settings. For Sparkle, ShipHook expects a `Developer ID Application` certificate.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        if signing.codeSignStyle == .manual {
-                            Group {
-                                HStack(alignment: .top) {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Label("Signing Identity", systemImage: "checkmark.shield")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                        Picker("Signing Identity", selection: selectedIdentityNameBinding) {
-                                            Text("None Selected").tag("")
-                                            ForEach(identities) { identity in
-                                                let suffix = identity.isRecommendedForSparkle ? " Recommended" : ""
-                                                Text("\(identity.displayName)\(suffix)").tag(identity.commonName)
-                                            }
-                                        }
-                                        .pickerStyle(.menu)
-                                        .labelsHidden()
-                                    }
-
-                                    Spacer()
-
-                                    Button("Refresh") {
-                                        onRefreshIdentities()
-                                    }
-                                    .buttonStyle(.bordered)
-                                }
-
-                                if identities.isEmpty {
-                                    Text("No valid local code-signing identities were found on this Mac. You do not need to upload a `.p12` into ShipHook itself, but you do need the signing certificate and private key installed in this Mac's keychain before manual signing can work.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                if let configuredIdentity = signing.codeSignIdentity, !configuredIdentity.isEmpty,
-                                   configuredIdentity.hasPrefix("Apple Development:") || configuredIdentity.hasPrefix("Mac Development:") {
-                                    Text("`\(configuredIdentity)` is a development certificate. That is not suitable for Sparkle release archives. Use a `Developer ID Application` identity instead.")
-                                        .font(.caption)
-                                        .foregroundStyle(.orange)
-                                }
-
-                                HStack(alignment: .top) {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Label("Notary Profile", systemImage: "checkmark.seal")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                        Picker("Notary Profile", selection: selectedNotaryProfileBinding) {
-                                            Text("None Selected").tag("")
-                                            ForEach(notarizationProfiles, id: \.self) { profile in
-                                                Text(profile).tag(profile)
-                                            }
-                                        }
-                                        .pickerStyle(.menu)
-                                        .labelsHidden()
-                                    }
-
-                                    Spacer()
-                                }
-
-                                if notarizationProfiles.isEmpty {
-                                    Text("No local notary profiles are known to ShipHook yet. Use the setup action below to store one in your keychain on this Mac.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                HStack(spacing: 10) {
-                                    Button {
-                                        showingNotaryProfileSheet = true
-                                    } label: {
-                                        Label("Set Up Notary Profile", systemImage: "key.fill")
-                                            .labelStyle(.titleAndIcon)
-                                    }
-                                    .buttonStyle(GlassActionButtonStyle())
-
-                                    if let profile = signing.notarizationProfile, !profile.isEmpty {
-                                        Text("Using local keychain profile `\(profile)`")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-
-                                if let notaryStatusMessage {
-                                    Text(notaryStatusMessage)
-                                        .font(.caption)
-                                        .foregroundStyle(notaryStatusIsError ? .red : .green)
-                                }
-                            }
-                        }
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .trailing)))
-                } else {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 8) {
-                            Text("Mode")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text(signing.codeSignStyle == .automatic ? "Automatic" : "Manual")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        if let identity = signing.codeSignIdentity, !identity.isEmpty {
-                            HStack(spacing: 8) {
-                                Text("Identity")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text(identity)
-                                    .font(.caption)
-                                    .lineLimit(1)
-                            }
-                        }
-                        if let profile = signing.notarizationProfile, !profile.isEmpty {
-                            HStack(spacing: 8) {
-                                Text("Notary")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text(profile)
-                                    .font(.caption)
-                            }
-                        }
-                        Text("Tap configure to edit signing identity and notarisation profile.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .leading)))
+                if !showSigningConfiguration {
+                    Text([signing.codeSignStyle == .automatic ? "Use Xcode signing" : "Manual signing",
+                          signing.notarizationProfile].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .frame(minHeight: 120, alignment: .topLeading)
         }
-        .glassSection()
+        .serverSection()
         .sheet(isPresented: $showingNotaryProfileSheet) {
             NotaryProfileSheet(
                 initialProfileName: signing.notarizationProfile ?? "",
@@ -1216,6 +1084,61 @@ private struct SigningOverridesEditor: View {
                     }
                 }
             )
+        }
+    }
+
+    private var signingOptions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Signing Method", selection: $signing.codeSignStyle) {
+                Text("Use Xcode Settings").tag(SigningConfiguration.CodeSignStyle.automatic)
+                Text("Manual Override").tag(SigningConfiguration.CodeSignStyle.manual)
+            }
+            .pickerStyle(.segmented)
+
+            if signing.codeSignStyle == .manual {
+                HStack {
+                    Picker("Developer ID Identity", selection: selectedIdentityNameBinding) {
+                        Text("Choose an identity").tag("")
+                        if let configured = signing.codeSignIdentity, !configured.isEmpty,
+                           !identities.contains(where: { $0.commonName == configured }) {
+                            Text("\(configured) (unavailable)").tag(configured)
+                        }
+                        ForEach(identities) { identity in
+                            Text(identity.displayName).tag(identity.commonName)
+                        }
+                    }
+                    Button("Refresh", action: onRefreshIdentities)
+                }
+                if identities.isEmpty {
+                    Label("Install a Developer ID Application certificate and private key in this Mac’s Keychain.",
+                          systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(.orange)
+                } else if let name = signing.codeSignIdentity,
+                          let identity = identities.first(where: { $0.commonName == name }),
+                          !identity.isRecommendedForSparkle {
+                    Label("Choose a Developer ID Application identity for distribution.",
+                          systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(.orange)
+                }
+            }
+            HStack {
+                Picker("Notarization Profile", selection: selectedNotaryProfileBinding) {
+                    Text("Choose a profile").tag("")
+                    if let configured = signing.notarizationProfile, !configured.isEmpty,
+                       !notarizationProfiles.contains(configured) {
+                        Text("\(configured) (configured)").tag(configured)
+                    }
+                    ForEach(notarizationProfiles, id: \.self) { profile in
+                        Text(profile).tag(profile)
+                    }
+                }
+                Button("Set Up Profile…") { showingNotaryProfileSheet = true }
+            }
+            if signing.notarizationProfile?.isEmpty != false {
+                Text("Choose a Keychain profile for notarizing distribution builds.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let notaryStatusMessage {
+                Text(notaryStatusMessage).font(.caption).foregroundStyle(notaryStatusIsError ? .red : .green)
+            }
         }
     }
 
@@ -1245,17 +1168,6 @@ private struct SigningOverridesEditor: View {
                 signing.notarizationProfile = newValue.isEmpty ? nil : newValue
             }
         )
-    }
-
-    private func labeledField(_ title: String, symbol: String, text: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label(title, systemImage: symbol)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            TextField(title, text: text)
-                .textFieldStyle(.roundedBorder)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -1341,26 +1253,19 @@ private struct NotaryProfileSheet: View {
 }
 
 private struct RepositoryEditor: View {
-    private enum EditorTab: Hashable {
-        case status
-        case builds
-        case configuration
-    }
-
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openSettings) private var openApplicationSettings
     @EnvironmentObject private var appState: AppState
     @Binding var repository: RepositoryConfiguration
     let runtimeState: RepositoryRuntimeState
+    let page: RepositoryPage
+    let settingsPage: RepositorySettingsPage
+    let onOpenSettings: (RepositorySettingsPage) -> Void
     let onResetBuildState: () -> Void
     let onDeleteRequested: () -> Void
-    @State private var showAdvanced = false
-    @State private var showRepositoryDetails = true
-    @State private var showPaths = false
-    @State private var showWebhooks = false
-    @State private var showBuildAutomation = false
-    @State private var showSparkleSettings = false
-    @State private var showRepositorySetup = false
-    @State private var selectedTab: EditorTab = .status
+    @State private var showBuildPaths = false
+    @State private var showUpdateOptions = false
+    @State private var showLogTail = false
+    @State private var confirmResetBuild = false
     @State private var betaIconSelectionError: String?
     @State private var rollbackCandidate: GitHubReleaseSummary?
     @State private var showReleaseExplorerManager = false
@@ -1374,57 +1279,19 @@ private struct RepositoryEditor: View {
     @State private var copiedLogToastVisible = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            GlassSegmentedControl(
-                selection: $selectedTab,
-                options: [
-                    (.status, "Status"),
-                    (.builds, "Builds & Releases"),
-                    (.configuration, "Configuration")
-                ]
-            )
-
-            LazyVGrid(columns: cardColumns, alignment: .leading, spacing: 14) {
-                switch selectedTab {
-                case .status:
-                    statusPanel
-                    stageOutputPanel
-                case .builds:
-                    buildHistoryPanel
-                    releaseExplorerPanel
-                case .configuration:
-                    repositoryPanel
-                    buildSummaryPanel
-                    sparklePanel
-                    signingPanel
-                    publishPanel
-                    DisclosureGroup("Advanced Build Settings", isExpanded: $showAdvanced) {
-                        advancedBuildPanel
-                            .padding(.top, 12)
-                    }
-                    .glassSection()
-                    deleteAction
-                }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                pageContent
             }
+            .frame(maxWidth: 960)
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .onAppear {
-            appState.refreshReleaseExplorer(for: repository.id, force: false)
-            appState.preloadBuildCommitAuthors(for: repository.id)
-        }
-        .overlay(alignment: .bottomTrailing) {
-            if copiedLogToastVisible {
-                Label("Copied Output", systemImage: "checkmark.circle.fill")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.thickMaterial, in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(.white.opacity(0.14))
-                    }
-                    .padding(.trailing, 8)
-                    .padding(.bottom, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+        .id(page == .configuration ? settingsPage.rawValue : page.rawValue)
+        .task(id: page) {
+            if page == .builds {
+                appState.refreshReleaseExplorer(for: repository.id, force: false)
+                appState.preloadBuildCommitAuthors(for: repository.id)
             }
         }
         .alert("Rollback Release", isPresented: Binding(
@@ -1464,823 +1331,462 @@ private struct RepositoryEditor: View {
         }
     }
 
-    private var cardColumns: [GridItem] {
-        [
-            GridItem(.adaptive(minimum: 420, maximum: 760), spacing: 14, alignment: .top)
-        ]
+    @ViewBuilder
+    private var pageContent: some View {
+        switch page {
+        case .status:
+            statusPanel
+            stageOutputPanel
+        case .builds:
+            buildHistoryPanel
+            releaseExplorerPanel
+        case .configuration:
+            switch settingsPage {
+            case .source: repositoryPanel
+            case .build: buildPanel
+            case .signing: signingPanel
+            case .publishing: publishingPanel
+            case .developer: developerAccessPanel
+            case .advanced: advancedPanel
+            }
+        }
     }
 
     private var statusPanel: some View {
-        let progress = phaseProgress(for: runtimeState.buildPhase, detail: runtimeState.buildDetail)
-        let latestBuild = appState.latestBuildRecord(for: repository.id)
-        let displayedVersion = appState.displayedVersion(for: repository)
-        let releaseChannel = runtimeState.releaseChannel ?? latestBuild?.releaseChannel
-        let statusActivity: RepositoryActivity = repository.isEnabled ? runtimeState.activity : .idle
-        let statusText = repository.isEnabled ? runtimeState.activity.rawValue.capitalized : "Paused"
-        let statusIcon = repository.isEnabled ? repositoryStatusSymbol(for: runtimeState.activity) : "pause.circle.fill"
-        let effectiveStatusColor = repository.isEnabled ? statusColor : pausedAccentColor
-        return VStack(alignment: .leading, spacing: 12) {
+        let status = RepositoryDisplayStatus(repository, state: runtimeState)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("Status", systemImage: "bolt.horizontal.circle")
-                    .font(.title3.bold())
+                Label(status.label, systemImage: status.icon)
+                    .font(.headline).foregroundStyle(status.tint)
                 Spacer()
-                HStack(spacing: 8) {
-                    if statusActivity == .building {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(effectiveStatusColor)
-                    } else {
-                        Image(systemName: statusIcon)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(effectiveStatusColor)
-                    }
-
-                    Text(statusText)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(effectiveStatusColor)
+                if let start = runtimeState.buildStartedAt, runtimeState.activity == .building {
+                    Text("Started \(start.formatted(date: .omitted, time: .shortened))")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(effectiveStatusColor.opacity(0.18), in: Capsule())
             }
 
             Text(runtimeState.summary)
-                .foregroundStyle(primaryStatusTint)
+                .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
 
-            if let authorLogin = runtimeState.lastCommitAuthorLogin, !authorLogin.isEmpty {
-                HStack(spacing: 8) {
-                    if let avatarURL = runtimeState.lastCommitAuthorAvatarURL {
-                        AsyncImage(url: avatarURL) { phase in
-                            switch phase {
-                            case let .success(image):
-                                image
-                                    .resizable()
-                                    .scaledToFill()
-                            default:
-                                Circle()
-                                    .fill(.thinMaterial)
-                            }
-                        }
-                        .frame(width: 20, height: 20)
-                        .clipShape(Circle())
-                    }
+            if runtimeState.activity == .building, runtimeState.buildPhase != .queued {
+                let progress = phaseProgress(for: runtimeState.buildPhase, detail: runtimeState.buildDetail)
+                ProgressView(value: progress.current, total: progress.total) {
+                    Text(progress.label).font(.caption.weight(.medium))
+                }
+                .tint(status.tint)
+            }
 
-                    if let profileURL = runtimeState.lastCommitAuthorProfileURL {
-                        Link("@\(authorLogin)", destination: profileURL)
-                            .font(.caption.weight(.semibold))
+            Divider()
+            statusMetrics
+            if let login = runtimeState.lastCommitAuthorLogin, !login.isEmpty {
+                HStack(spacing: 5) {
+                    Text("Commit author").foregroundStyle(.secondary)
+                    if let url = runtimeState.lastCommitAuthorProfileURL {
+                        Link("@\(login)", destination: url)
                     } else {
-                        Text("@\(authorLogin)")
-                            .font(.caption.weight(.semibold))
+                        Text("@\(login)")
                     }
-                    Text("published this commit")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
+                .font(.caption)
             }
-
-            if let latestBuild {
-                Label("Current version: \(latestBuild.version)", systemImage: "tag")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if let displayedVersion {
-                Label("Published version: \(displayedVersion)", systemImage: "tag")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if releaseChannel == .beta {
-                Label("Channel: Beta", systemImage: "flask.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.orange)
-            } else {
-                Label("Channel: Stable", systemImage: "checkmark.seal")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if runtimeState.activity == .building {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(statusColor)
-                        Text("Step \(Int(progress.current)) of \(Int(progress.total)) - \(progress.label)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(statusColor)
-                    }
-
-                    ProgressView(value: progress.current, total: progress.total)
-                        .tint(statusColor)
-                }
-            }
-
             if let error = runtimeState.lastError {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .textSelection(.enabled)
-
-                    if !runtimeState.lastErrorSuggestions.isEmpty {
-                        ForEach(runtimeState.lastErrorSuggestions) { suggestion in
-                            errorSuggestionRow(suggestion)
-                        }
-                    }
+                Divider()
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                ForEach(runtimeState.lastErrorSuggestions) { suggestion in
+                    errorSuggestionRow(suggestion)
                 }
-            }
-
-            HStack(alignment: .top, spacing: 18) {
-                if let buildStartedAt = runtimeState.buildStartedAt {
-                    Label(buildStartedAt.formatted(date: .abbreviated, time: .shortened), systemImage: "clock")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                if let logPath = runtimeState.lastLogPath, !logPath.isEmpty {
-                    Label(logPath, systemImage: "doc.text")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
-            }
-
-            if runtimeState.activity == .building {
-                Button("Reset Build State") {
-                    onResetBuildState()
-                }
-                .buttonStyle(.bordered)
             }
         }
-        .glassSection()
+        .serverSection()
+    }
+
+    private var statusMetrics: some View {
+        let latest = appState.latestBuildRecord(for: repository.id)
+        let version = latest?.version ?? appState.displayedVersion(for: repository)
+        return HStack(alignment: .top, spacing: 14) {
+            statusMetric("Published version", version.map { "v\($0)" } ?? "None yet")
+            statusMetric("Last check", runtimeState.lastCheckDate?.formatted(date: .abbreviated, time: .shortened) ?? "Not checked")
+            statusMetric("Last successful release", (runtimeState.lastSuccessDate ?? latest?.builtAt)?
+                .formatted(date: .abbreviated, time: .shortened) ?? "None yet")
+        }
+    }
+
+    private func statusMetric(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.callout.weight(.medium)).lineLimit(2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var stageOutputPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Label("Build Progress", systemImage: "point.3.connected.trianglepath.dotted")
-                    .font(.title3.bold())
+                Label("Build Progress", systemImage: "list.bullet.rectangle").font(.headline)
                 Spacer()
-                if let logPath = runtimeState.lastLogPath, !logPath.isEmpty {
-                    Button {
-                        revealLatestLog()
+                if let path = runtimeState.lastLogPath, !path.isEmpty {
+                    Button("Reveal Log", systemImage: "folder", action: revealLatestLog)
+                }
+                Button(copiedLogToastVisible ? "Copied" : "Copy Log Tail", systemImage: "doc.on.doc", action: copyLatestLogToPasteboard)
+                    .disabled(runtimeState.lastLog.isEmpty)
+                if runtimeState.activity == .building {
+                    Menu {
+                        Button("Reset Build State…") { confirmResetBuild = true }
                     } label: {
-                        Label("Reveal Log", systemImage: "arrow.down.doc")
+                        Image(systemName: "ellipsis.circle")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel("Build Actions")
                 }
-                Button {
-                    copyLatestLogToPasteboard()
-                } label: {
-                    Label("Copy Log Tail", systemImage: "doc.on.doc")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(runtimeState.lastLog.isEmpty)
             }
+            .controlSize(.small)
 
             if runtimeState.stageMessages.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "clock")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                    Text("No build activity yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, minHeight: 120)
-                .background(.regularMaterial.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                Text("No build activity yet.").font(.callout).foregroundStyle(.secondary)
             } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(runtimeState.stageMessages.enumerated()), id: \.offset) { index, message in
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: index == runtimeState.stageMessages.count - 1 ? "smallcircle.filled.circle" : "checkmark.circle")
-                                .foregroundStyle(index == runtimeState.stageMessages.count - 1 ? statusColor : .secondary)
-                                .frame(width: 18)
-                            Text(message)
-                                .font(.caption)
-                                .foregroundStyle(index == runtimeState.stageMessages.count - 1 ? .primary : .secondary)
-                                .textSelection(.enabled)
-                        }
-                    }
+                ForEach(Array(runtimeState.stageMessages.suffix(8).enumerated()), id: \.offset) { index, message in
+                    let latest = index == min(8, runtimeState.stageMessages.count) - 1
+                    Label(message, systemImage: latest ? "smallcircle.filled.circle" : "checkmark")
+                        .font(.callout).foregroundStyle(latest ? Color.primary : Color.secondary)
+                        .textSelection(.enabled)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(.regularMaterial.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
-
-            if let logPath = runtimeState.lastLogPath, !logPath.isEmpty {
-                Text(logPath)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .lineLimit(1)
+            if !runtimeState.lastLog.isEmpty {
+                DisclosureGroup("Live Log Tail", isExpanded: $showLogTail) {
+                    ScrollView([.horizontal, .vertical]) {
+                        Text(runtimeState.lastLog.split(separator: "\n", omittingEmptySubsequences: false).suffix(60).joined(separator: "\n"))
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled).fixedSize(horizontal: true, vertical: true).padding(8)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 110, maxHeight: 180, alignment: .leading)
+                    .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 5))
+                    .padding(.top, 5)
+                }
+                .font(.callout)
             }
         }
-        .glassSection()
+        .serverSection()
+        .confirmationDialog("Reset Build State?", isPresented: $confirmResetBuild, titleVisibility: .visible) {
+            Button("Reset Build State", role: .destructive, action: onResetBuildState)
+        } message: {
+            Text("Use this to clear a stale build status. Check that the build has finished before resetting.")
+        }
     }
 
     private var buildHistoryPanel: some View {
         let history = appState.history(for: repository.id)
-        let latestBuild = history.first
-        let previewBuilds = Array(history.prefix(2))
-        let remainingCount = max(0, history.count - previewBuilds.count)
-
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label("Build History", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
-                    .font(.title3.bold())
+                Label("Build History", systemImage: "clock.arrow.circlepath").font(.headline)
                 Spacer()
-                if let latestBuild {
-                    HStack(spacing: 8) {
-                        Text("Current v\(latestBuild.version)")
-                            .font(.caption.weight(.semibold))
-                        if latestBuild.releaseChannel == .beta {
-                            Label("Beta", systemImage: "flask.fill")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.orange)
-                        }
+                if !history.isEmpty {
+                    Button("Explore Builds", systemImage: "rectangle.stack") {
+                        buildExplorerPage = 0
+                        managerBuildDetailsCandidate = nil
+                        showBuildExplorer = true
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.thinMaterial, in: Capsule())
                 }
             }
-
+            .controlSize(.small)
             if history.isEmpty {
-                Text("No completed builds yet.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text("No completed builds yet.").font(.callout).foregroundStyle(.secondary)
             } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(previewBuilds) { record in
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: record.id == latestBuild?.id ? "checkmark.circle.fill" : "clock.fill")
-                                .foregroundStyle(record.id == latestBuild?.id ? .green : .secondary)
-                                .frame(width: 16)
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 8) {
-                                    Text("v\(record.version)")
-                                        .font(.subheadline.weight(.semibold))
-                                    if record.releaseChannel == .beta {
-                                        Label("Beta", systemImage: "flask.fill")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.orange)
-                                    }
-                                    if record.id == latestBuild?.id {
-                                        Text("Current")
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 3)
-                                            .background(.thinMaterial, in: Capsule())
-                                    }
-                                }
-
-                                Text("Commit \(record.sha.prefix(7))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-
-                                Text(record.builtAt.formatted(date: .abbreviated, time: .shortened))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-
-                                buildAuthorLine(for: record)
-                            }
-
-                            Spacer()
-
-                            Button {
-                                buildDetailsCandidate = record
-                            } label: {
-                                Image(systemName: "info.circle")
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    if remainingCount > 0 {
-                        Text("\(remainingCount) more build\(remainingCount == 1 ? "" : "s").")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    HStack {
-                        Spacer()
-                        Button {
-                            buildExplorerPage = 0
-                            managerBuildDetailsCandidate = nil
-                            showBuildExplorer = true
-                        } label: {
-                            Label("Explore Builds", systemImage: "rectangle.stack")
-                        }
-                        .buttonStyle(GlassActionButtonStyle())
-                    }
+                ForEach(history.prefix(5)) { record in
+                    Divider()
+                    buildHistoryRow(record)
                 }
             }
         }
-        .glassSection()
-        .onAppear {
-            appState.preloadBuildCommitAuthors(for: repository.id)
+        .serverSection()
+    }
+
+    private func buildHistoryRow(_ record: BuildRecord) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.circle").foregroundStyle(.green).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("v\(record.version)").font(.callout.weight(.semibold))
+                    if record.releaseChannel == .beta {
+                        Text("Beta").font(.caption).foregroundStyle(.orange)
+                    }
+                    Text(record.sha.prefix(7)).font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                buildAuthorLine(for: record)
+            }
+            Spacer(minLength: 4)
+            Text(record.builtAt, format: .dateTime.month().day().hour().minute())
+                .font(.caption).foregroundStyle(.secondary)
+            Button("Details") { buildDetailsCandidate = record }.controlSize(.small)
         }
     }
 
     private var releaseExplorerPanel: some View {
         let releases = appState.releasesByRepository[repository.id] ?? []
-        let isLoading = appState.releaseExplorerLoadingRepositoryIDs.contains(repository.id)
-        let error = appState.releaseExplorerErrors[repository.id]
-        let lastRefreshed = appState.releaseExplorerLastRefreshedAt[repository.id]
-        let previewReleases = Array(releases.prefix(2))
-        let remainingCount = max(0, releases.count - previewReleases.count)
-
-        return VStack(alignment: .leading, spacing: 12) {
+        let loading = appState.releaseExplorerLoadingRepositoryIDs.contains(repository.id)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label("Release Explorer", systemImage: "shippingbox.and.arrow.backward")
-                    .font(.title3.bold())
+                Label("GitHub Releases", systemImage: "shippingbox").font(.headline)
                 Spacer()
-                Text(releaseExplorerRefreshLabel(from: lastRefreshed))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button {
-                    appState.refreshReleaseExplorer(for: repository.id)
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.headline)
+                Button("Refresh", systemImage: "arrow.clockwise") { appState.refreshReleaseExplorer(for: repository.id) }
+                    .disabled(loading)
+                if !releases.isEmpty {
+                    Button("Explore Releases", systemImage: "rectangle.stack") {
+                        releaseExplorerPage = 0
+                        managerReleaseDetailsCandidate = nil
+                        showReleaseExplorerManager = true
+                    }
                 }
-                .buttonStyle(.plain)
-                .padding(6)
-                .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(.white.opacity(0.14))
-                }
-                .disabled(isLoading)
             }
-
-            if let error, !error.isEmpty {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+            .controlSize(.small)
+            if let error = appState.releaseExplorerErrors[repository.id], !error.isEmpty {
+                Label(error, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red)
             }
-
-            if isLoading && releases.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Loading releases...")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            if loading && releases.isEmpty {
+                ProgressView("Loading releases…").controlSize(.small)
             } else if releases.isEmpty {
-                Text("No releases found yet.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text("No releases found yet.").font(.callout).foregroundStyle(.secondary)
             } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(previewReleases) { release in
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: release.isBeta ? "flask.fill" : "checkmark.seal.fill")
-                                .foregroundStyle(release.isBeta ? .orange : .green)
-                                .frame(width: 16)
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 8) {
-                                    Text(release.tagName)
-                                        .font(.subheadline.weight(.semibold))
-                                    Text(release.isBeta ? "Beta" : "Stable")
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background((release.isBeta ? Color.orange : Color.green).opacity(0.15), in: Capsule())
-                                        .foregroundStyle(release.isBeta ? .orange : .green)
-                                }
-
-                                Text(release.name)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-
-                                if let publishedAt = release.publishedAt {
-                                    Text(publishedAt.formatted(date: .abbreviated, time: .shortened))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                releaseAuthorLine(for: release)
-                            }
-
-                            Spacer()
-
-                            Button {
-                                releaseDetailsCandidate = release
-                            } label: {
-                                Image(systemName: "info.circle")
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    if remainingCount > 0 {
-                        Text("\(remainingCount) more release\(remainingCount == 1 ? "" : "s").")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    HStack {
-                        Spacer()
-                        Button {
-                            releaseExplorerPage = 0
-                            managerReleaseDetailsCandidate = nil
-                            showReleaseExplorerManager = true
-                        } label: {
-                            Label("Explore Releases", systemImage: "rectangle.stack")
-                        }
-                        .buttonStyle(GlassActionButtonStyle())
-                    }
+                ForEach(releases.prefix(5)) { release in
+                    Divider()
+                    releaseRow(release)
                 }
             }
         }
-        .glassSection()
+        .serverSection()
+    }
+
+    private func releaseRow(_ release: GitHubReleaseSummary) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: release.isBeta ? "flask" : "tag")
+                .foregroundStyle(release.isBeta ? Color.orange : Color.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(release.tagName).font(.callout.weight(.semibold))
+                    if release.isBeta { Text("Beta").font(.caption).foregroundStyle(.orange) }
+                    if release.name != release.tagName {
+                        Text(release.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                releaseAuthorLine(for: release)
+            }
+            Spacer(minLength: 4)
+            if let date = release.publishedAt {
+                Text(date, format: .dateTime.month().day().hour().minute())
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Button("Details") { releaseDetailsCandidate = release }.controlSize(.small)
+        }
     }
 
     private var repositoryPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Repository Setup", systemImage: "folder.badge.gearshape")
-                    .font(.title3.bold())
-                Spacer()
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        showRepositorySetup.toggle()
-                    }
-                } label: {
-                    Label(showRepositorySetup ? "Done" : "Configure", systemImage: showRepositorySetup ? "checkmark.circle.fill" : "gearshape.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(showRepositorySetup ? .green : .secondary)
-                }
-                .buttonStyle(.plain)
+            settingsHeading("Source Repository", icon: "folder")
+            labeledField("App Display Name", symbol: "character.textbox", text: $repository.name)
+            HStack(alignment: .top, spacing: 12) {
+                labeledField("GitHub Owner", symbol: "person.crop.circle", text: $repository.owner)
+                labeledField("Repository", symbol: "shippingbox", text: $repository.repo)
+                labeledField("Source Branch", symbol: "arrow.triangle.branch", text: $repository.branch)
             }
-
-            ZStack {
-                if showRepositorySetup {
-                    VStack(alignment: .leading, spacing: 14) {
-                        grid {
-                            HStack(alignment: .top, spacing: 14) {
-                                labeledField("Display Name", symbol: "character.textbox", text: $repository.name)
-                                labeledField("Owner", symbol: "person.crop.circle", text: $repository.owner)
-                                labeledField("Repo", symbol: "shippingbox", text: $repository.repo)
-                            }
-
-                            HStack(alignment: .top, spacing: 14) {
-                                labeledField("Source Branch", symbol: "point.topleft.down.curvedto.point.bottomright.up", text: $repository.branch)
-                                labeledField("Appcast Publishing Branch", symbol: "arrow.up.right", text: optionalStringBinding($repository.feedBranch))
-                            }
-                            labeledField("Release Namespace", symbol: "tag", text: Binding(
-                                get: { repository.releaseNamespace ?? "" },
-                                set: { newValue in
-                                    let oldDefault = repository.defaultFeedURL()
-                                    let rewriteDefault = repository.sparkle?.appcastURL == oldDefault || repository.sparkle?.appcastURL == nil
-                                    repository.releaseNamespace = newValue.isEmpty ? nil : newValue
-                                    if rewriteDefault {
-                                        let newDefault = repository.defaultFeedURL()
-                                        repository.sparkle?.appcastURL = newDefault
-                                    }
-                                }
-                            ))
-                            Text("Existing apps can keep their current namespace and feed. Changing it creates a different Sparkle feed and release tag prefix.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            labeledField("Additional Trusted Test Branches", symbol: "checkmark.shield", text: Binding(
-                                get: { repository.developerTestBranches.joined(separator: ", ") },
-                                set: { repository.developerTestBranches = $0.components(separatedBy: ",") }
-                            ))
-                            Text("Comma-separated branch names. Builds from these branches can run project scripts on the build Mac.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            labeledField("Bundle Identifier for Archive Imports", symbol: "archivebox", text: Binding(
-                                get: { repository.developerArchiveBundleID ?? "" },
-                                set: { repository.developerArchiveBundleID = $0.isEmpty ? nil : $0 }
-                            ))
-                            Text("Set this to let developers with archive permission submit Xcode archives for private distribution.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        HStack(spacing: 16) {
-                            Toggle("Build on first seen commit", isOn: $repository.buildOnFirstSeen)
-                            Spacer()
-                        }
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label("Release Mode", systemImage: "playpause.circle")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            GlassSegmentedControl(
-                                selection: $repository.releaseMode,
-                                options: [
-                                    (.automated, "Automated"),
-                                    (.manual, "Manual")
-                                ]
-                            )
-                            Text(repository.releaseMode == .manual ? "Manual repositories only check and release when you press Check Now." : "Automated repositories are checked by ShipHook's background polling loop.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        GlassSegmentedControl(
-                            selection: $repository.versionStrategy,
-                            options: [
-                                (.shortSHA, "Short SHA"),
-                                (.shortSHATimestamp, "SHA + Timestamp"),
-                                (.dateAndShortSHA, "Date + SHA")
-                            ]
-                        )
-
-                        DisclosureGroup("Paths & Optional Overrides", isExpanded: $showPaths) {
-                            VStack(alignment: .leading, spacing: 14) {
-                                HStack(alignment: .bottom) {
-                                    labeledField("Local Checkout Path", symbol: "folder", text: $repository.localCheckoutPath)
-                                    Button("Browse…") {
-                                        if let chosen = chooseCheckoutFolder(startingAt: repository.localCheckoutPath) {
-                                            repository.moveCheckout(to: chosen)
-                                        }
-                                    }
-                                }
-                                HStack(alignment: .top, spacing: 14) {
-                                    labeledField("Working Directory", symbol: "terminal", text: optionalStringBinding($repository.workingDirectory))
-                                    labeledField("Token Env Var", symbol: "key.horizontal", text: optionalStringBinding($repository.githubTokenEnvVar))
-                                }
-                                labeledField("Release Notes Path Override", symbol: "note.text", text: optionalStringBinding($repository.releaseNotesPath))
-                                Text("Leave this empty to generate Sparkle release notes from the commit title and description being built.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.top, 10)
-                        }
+            HStack(alignment: .bottom, spacing: 8) {
+                labeledField("Local Checkout", symbol: "folder", text: $repository.localCheckoutPath)
+                Button("Browse…") {
+                    if let chosen = chooseCheckoutFolder(startingAt: repository.localCheckoutPath) {
+                        repository.moveCheckout(to: chosen)
                     }
-                    .transition(.opacity.combined(with: .move(edge: .trailing)))
-                } else {
-                    summaryGrid(rows: [
-                        ("Repository", "\(repository.owner)/\(repository.repo)", "shippingbox"),
-                        ("Branch", repository.branch, "point.topleft.down.curvedto.point.bottomright.up"),
-                        ("Checkout", repository.localCheckoutPath, "folder")
-                    ])
-                    .transition(.opacity.combined(with: .move(edge: .leading)))
                 }
             }
-            .frame(minHeight: 120, alignment: .topLeading)
+            Divider()
+            settingsHeading("Release Trigger", icon: "playpause")
+            Picker("Release Mode", selection: $repository.releaseMode) {
+                Text("Monitor GitHub").tag(RepositoryConfiguration.ReleaseMode.automated)
+                Text("Manual Releases").tag(RepositoryConfiguration.ReleaseMode.manual)
+            }
+            .pickerStyle(.segmented)
+            if repository.releaseMode == .automated {
+                Text("ShipHook checks the source branch and publishes eligible builds.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Build on the first detected commit", isOn: $repository.buildOnFirstSeen)
+            } else {
+                Text("Choose Build & Publish when you want to release.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
-        .glassSection()
+        .serverSection()
     }
 
-    private var buildSummaryPanel: some View {
+    private var buildPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Build Automation", systemImage: "hammer")
-                    .font(.title3.bold())
-                Spacer()
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        showBuildAutomation.toggle()
-                    }
-                } label: {
-                    Label(showBuildAutomation ? "Done" : "Configure", systemImage: showBuildAutomation ? "checkmark.circle.fill" : "gearshape.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(showBuildAutomation ? .green : .secondary)
-                }
-                .buttonStyle(.plain)
+            settingsHeading("Build", icon: "hammer")
+            Picker("Build Method", selection: buildModeBinding) {
+                Text("Xcode Archive").tag(RepositoryConfiguration.BuildMode.xcodeArchive)
+                Text("Shell Command").tag(RepositoryConfiguration.BuildMode.shell)
             }
-
-            ZStack {
-                if showBuildAutomation {
-                    VStack(alignment: .leading, spacing: 12) {
-                        switch repository.buildMode {
-                        case .xcodeArchive:
-                            let xcode = xcodeBinding
-                            HStack(alignment: .top, spacing: 14) {
-                                labeledField("Scheme", symbol: "shippingbox.circle", text: xcode.scheme)
-                                labeledField("App Name", symbol: "app", text: xcode.appName)
-                                labeledField("Configuration", symbol: "slider.horizontal.3", text: xcode.configuration)
-                            }
-                            HStack(alignment: .top, spacing: 14) {
-                                labeledField("Archive Path", symbol: "archivebox", text: xcode.archivePath)
-                                labeledField("Bundle ID Override (optional)", symbol: "app.badge", text: optionalStringBinding(xcode.bundleIdentifierOverride))
-                                labeledField("Artifact Path", symbol: "app.badge", text: xcode.artifactPath)
-                            }
-                        case .shell:
-                            let shell = shellBinding
-                            labeledField("Build Command", symbol: "terminal", text: shell.command, axis: .vertical)
-                            labeledField("Artifact Path", symbol: "app.badge", text: shell.artifactPath)
-                        }
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .trailing)))
-                } else {
-                    VStack(alignment: .leading, spacing: 12) {
-                        switch repository.buildMode {
-                        case .xcodeArchive:
-                            let xcode = xcodeBinding
-                            summaryGrid(rows: [
-                                ("Scheme", xcode.wrappedValue.scheme, "shippingbox.circle"),
-                                ("App Name", xcode.wrappedValue.appName, "app"),
-                                ("Configuration", xcode.wrappedValue.configuration, "slider.horizontal.3")
-                            ])
-                        case .shell:
-                            let shell = shellBinding.wrappedValue
-                            summaryGrid(rows: [
-                                ("Build Command", shell.command, "terminal"),
-                                ("Artifact Path", shell.artifactPath, "app.badge")
-                            ])
-                        }
-                        Text("Tap the configure icon to edit build settings.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .leading)))
-                }
-            }
-            .frame(minHeight: 130, alignment: .topLeading)
-        }
-        .glassSection()
-    }
-
-    private var publishPanel: some View {
-        let notifications = notificationBinding
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Webhooks", systemImage: "message.badge")
-                    .font(.title3.bold())
-                Spacer()
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        showWebhooks.toggle()
-                    }
-                } label: {
-                    Label(showWebhooks ? "Done" : "Configure", systemImage: showWebhooks ? "checkmark.circle.fill" : "gearshape.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(showWebhooks ? .green : .secondary)
-                }
-                .buttonStyle(.plain)
-            }
-
-            ZStack {
-                if showWebhooks {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Toggle("Post to Discord after successful publish", isOn: notifications.postOnSuccess)
-                        Toggle("Post to Discord after failed build", isOn: notifications.postOnFailure)
-                        labeledField("Discord Webhook URL", symbol: "message.badge", text: optionalStringBinding(notifications.discordWebhookURL))
-                        Text("Discord webhook delivery is best-effort. ShipHook logs webhook failures but does not fail the release after the app is already published.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .trailing)))
-                } else {
-                    summaryGrid(rows: [
-                        ("Success Notifications", notifications.wrappedValue.postOnSuccess ? "Enabled" : "Disabled", "checkmark.circle"),
-                        ("Failure Notifications", notifications.wrappedValue.postOnFailure ? "Enabled" : "Disabled", "xmark.circle"),
-                        ("Webhook URL", notifications.wrappedValue.discordWebhookURL ?? "", "message.badge")
-                    ])
-                    .transition(.opacity.combined(with: .move(edge: .leading)))
-                }
-            }
-            .frame(minHeight: 120, alignment: .topLeading)
-        }
-        .glassSection()
-    }
-
-    private var sparklePanel: some View {
-        let sparkle = sparkleBinding
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Sparkle", systemImage: "sparkles")
-                    .font(.title3.bold())
-                Spacer()
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        showSparkleSettings.toggle()
-                    }
-                } label: {
-                    Label(showSparkleSettings ? "Done" : "Configure", systemImage: showSparkleSettings ? "checkmark.circle.fill" : "gearshape.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(showSparkleSettings ? .green : .secondary)
-                }
-                .buttonStyle(.plain)
-            }
-
-            ZStack {
-                if showSparkleSettings {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Toggle("GitHub Releases only", isOn: Binding(
-                            get: { repository.githubOnlyReleases == true },
-                            set: { repository.githubOnlyReleases = $0 }
-                        ))
-                        labeledField("Appcast URL", symbol: "link", text: appcastURLBinding)
-                            .disabled(repository.githubOnlyReleases == true)
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label("Beta Icon Path (.icon or .icns)", systemImage: "photo.badge.plus")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            HStack(alignment: .center, spacing: 10) {
-                                TextField("Path to beta icon", text: optionalStringBinding(sparkle.betaIconPath))
-                                    .textFieldStyle(.roundedBorder)
-                                Button("Browse") {
-                                    chooseBetaIcon()
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                        }
-                        Toggle("Skip build when project version is not newer than appcast", isOn: sparkle.skipIfVersionIsNotNewer)
-                        Toggle("Auto-increment build when appcast build is not newer", isOn: sparkle.autoIncrementBuild)
-                        Toggle("Use existing versioned release notes file when present", isOn: $repository.preferExistingReleaseNotesFile)
-                        Toggle("Generate Sparkle delta updates when supported", isOn: sparkle.deltaUpdatesEnabled)
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .trailing)))
-                } else {
-                    VStack(alignment: .leading, spacing: 10) {
-                        summaryGrid(rows: [
-                            ("Appcast", repository.githubOnlyReleases == true ? "GitHub Releases only" : appcastURLBinding.wrappedValue, "link"),
-                            ("Skip Older Versions", sparkle.wrappedValue.skipIfVersionIsNotNewer ? "Enabled" : "Disabled", "arrow.uturn.backward.circle"),
-                            ("Auto Increment Build", sparkle.wrappedValue.autoIncrementBuild ? "Enabled" : "Disabled", "number.circle"),
-                            ("Existing Release Notes", repository.preferExistingReleaseNotesFile ? "Prefer Existing File" : "Generate From Commits", "note.text"),
-                            ("Delta Updates", sparkle.wrappedValue.deltaUpdatesEnabled ? "Enabled" : "Disabled", "arrow.triangle.2.circlepath")
-                        ])
-                        Text("Tap the configure icon to edit Sparkle settings.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .leading)))
-                }
-            }
-            .frame(minHeight: 130, alignment: .topLeading)
-
-            if let betaIconSelectionError, !betaIconSelectionError.isEmpty {
-                Label(betaIconSelectionError, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
-        }
-        .glassSection()
-    }
-
-    private var signingPanel: some View {
-        SigningOverridesEditor(
-            title: "Signing",
-            signing: signingBinding,
-            identities: appState.availableSigningIdentities,
-            notarizationProfiles: appState.availableNotarizationProfiles,
-            onRefreshIdentities: appState.refreshSigningIdentities
-        )
-    }
-
-    private var deleteAction: some View {
-        HStack {
-            Spacer()
-            Button(role: .destructive) {
-                onDeleteRequested()
-            } label: {
-                Label("Delete Repository", systemImage: "trash")
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.red)
-        }
-    }
-
-    private var advancedBuildPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            GlassSegmentedControl(
-                selection: buildModeBinding,
-                options: [
-                    (.xcodeArchive, "Xcode Archive"),
-                    (.shell, "Shell Command")
-                ]
-            )
-
-            switch repository.buildMode {
-            case .xcodeArchive:
-                let xcode = xcodeBinding
-                grid {
-                    HStack(alignment: .top, spacing: 14) {
-                        labeledField("Project Path", symbol: "doc.text", text: optionalStringBinding(xcode.projectPath))
-                        labeledField("Workspace Path", symbol: "square.grid.2x2", text: optionalStringBinding(xcode.workspacePath))
-                    }
-                    HStack(alignment: .top, spacing: 14) {
-                        labeledField("Scheme", symbol: "shippingbox.circle", text: xcode.scheme)
-                        labeledField("App Name", symbol: "app", text: xcode.appName)
-                        labeledField("Configuration", symbol: "slider.horizontal.3", text: xcode.configuration)
-                    }
-                    HStack(alignment: .top, spacing: 14) {
-                        labeledField("Archive Path", symbol: "archivebox", text: xcode.archivePath)
-                        labeledField("Bundle ID Override (optional)", symbol: "app.badge", text: optionalStringBinding(xcode.bundleIdentifierOverride))
-                        labeledField("Artifact Path", symbol: "app.badge", text: xcode.artifactPath)
-                    }
-                }
-            case .shell:
+            .pickerStyle(.menu)
+            if repository.buildMode == .xcodeArchive {
+                xcodeBuildFields
+            } else {
                 let shell = shellBinding
                 labeledField("Build Command", symbol: "terminal", text: shell.command, axis: .vertical)
                 labeledField("Artifact Path", symbol: "app.badge", text: shell.artifactPath)
             }
         }
+        .serverSection()
+    }
+
+    private var xcodeBuildFields: some View {
+        let xcode = xcodeBinding
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                labeledField("Scheme", symbol: "shippingbox.circle", text: xcode.scheme)
+                labeledField("App Product Name", symbol: "app", text: xcode.appName)
+                labeledField("Configuration", symbol: "slider.horizontal.3", text: xcode.configuration)
+            }
+            labeledField("Bundle ID Override (optional)", symbol: "app.badge", text: optionalStringBinding(xcode.bundleIdentifierOverride))
+            DisclosureGroup("Xcode Project and Output Paths", isExpanded: $showBuildPaths) {
+                VStack(alignment: .leading, spacing: 10) {
+                    labeledField("Project Path", symbol: "doc.text", text: optionalStringBinding(xcode.projectPath))
+                    labeledField("Workspace Path", symbol: "square.grid.2x2", text: optionalStringBinding(xcode.workspacePath))
+                    labeledField("Archive Path", symbol: "archivebox", text: xcode.archivePath)
+                    labeledField("Artifact Path", symbol: "app.badge", text: xcode.artifactPath)
+                }
+                .padding(.top, 8)
+            }
+        }
+    }
+
+    private var publishingPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            settingsHeading("Publish Releases", icon: "shippingbox")
+            Picker("Destination", selection: Binding(
+                get: { repository.githubOnlyReleases == true },
+                set: { repository.githubOnlyReleases = $0 }
+            )) {
+                Text("GitHub and Sparkle").tag(false)
+                Text("GitHub Only").tag(true)
+            }
+            .pickerStyle(.segmented)
+            releaseNamespaceField
+
+            if repository.githubOnlyReleases != true {
+                sparkleFields
+            }
+
+            Divider()
+            settingsHeading("Release Notes", icon: "note.text")
+            Toggle("Prefer an existing versioned release notes file", isOn: $repository.preferExistingReleaseNotesFile)
+            labeledField("Release Notes File Override (optional)", symbol: "doc.text", text: optionalStringBinding($repository.releaseNotesPath))
+            Text("ShipHook generates notes from the release commit when a notes file isn’t used.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .serverSection()
+    }
+
+    private var releaseNamespaceField: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            labeledField("Release Namespace (optional)", symbol: "tag", text: Binding(
+                get: { repository.releaseNamespace ?? "" },
+                set: { newValue in
+                    let oldDefault = repository.defaultFeedURL()
+                    let rewriteDefault = repository.sparkle?.appcastURL == oldDefault || repository.sparkle?.appcastURL == nil
+                    repository.releaseNamespace = newValue.isEmpty ? nil : newValue
+                    if rewriteDefault { repository.sparkle?.appcastURL = repository.defaultFeedURL() }
+                }
+            ))
+            Text("Release tags use \(repository.releaseTagPrefix)<version>. Changing the namespace also changes the default Sparkle feed.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var sparkleFields: some View {
+        let sparkle = sparkleBinding
+        return VStack(alignment: .leading, spacing: 10) {
+            labeledField(
+                "Appcast URL", symbol: "link",
+                text: optionalStringBinding(sparkle.appcastURL), prompt: repository.defaultFeedURL()
+            )
+            labeledField("Appcast Publishing Branch (optional)", symbol: "arrow.up.right", text: optionalStringBinding($repository.feedBranch))
+            Text("Uses \(repository.publishingBranch) to publish the feed served by GitHub Pages.")
+                .font(.caption).foregroundStyle(.secondary)
+            DisclosureGroup("Sparkle Versioning and Beta Options", isExpanded: $showUpdateOptions) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Skip when the version is already published", isOn: sparkle.skipIfVersionIsNotNewer)
+                    Toggle("Auto-increment the build number when needed", isOn: sparkle.autoIncrementBuild)
+                    Toggle("Generate delta updates when supported", isOn: sparkle.deltaUpdatesEnabled)
+                    HStack(alignment: .bottom, spacing: 8) {
+                        labeledField("Beta Icon (.icon or .icns)", symbol: "photo.badge.plus", text: optionalStringBinding(sparkle.betaIconPath))
+                        Button("Browse…", action: chooseBetaIcon)
+                    }
+                    if let betaIconSelectionError {
+                        Label(betaIconSelectionError, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.red)
+                    }
+                }
+                .padding(.top, 8)
+            }
+        }
+    }
+
+    private var signingPanel: some View {
+        SigningOverridesEditor(
+            title: "Signing & Notarization",
+            signing: signingBinding,
+            identities: appState.availableSigningIdentities,
+            notarizationProfiles: appState.availableNotarizationProfiles,
+            onRefreshIdentities: appState.refreshSigningIdentities,
+            alwaysExpanded: true
+        )
+    }
+
+    private var developerAccessPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            settingsHeading("Developer Builds", icon: "person.badge.key")
+            labeledField("Additional Trusted Test Branches", symbol: "checkmark.shield", text: Binding(
+                get: { repository.developerTestBranches.joined(separator: ", ") },
+                set: { repository.developerTestBranches = $0.components(separatedBy: ",") }
+            ))
+            Text("Separate branch names with commas. These branches can run project build scripts on this Mac.")
+                .font(.caption).foregroundStyle(.secondary)
+            labeledField("Bundle Identifier for Archive Imports", symbol: "archivebox", text: optionalStringBinding($repository.developerArchiveBundleID))
+            Text("Required for connections allowed to upload Xcode archives for private signing and notarization.")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider()
+            if let dashboard = appState.webDashboardURLString.flatMap(URL.init(string:)) {
+                Link(destination: dashboard) { Label("Manage Connections in Web Dashboard", systemImage: "globe") }
+            } else {
+                LabeledContent("Web Dashboard", value: "Enable in ShipHook Settings → Automation")
+                    .font(.callout)
+            }
+        }
+        .serverSection()
+    }
+
+    private var advancedPanel: some View {
+        let notifications = notificationBinding
+        return VStack(alignment: .leading, spacing: 12) {
+            settingsHeading("Overrides", icon: "slider.horizontal.3")
+            labeledField("Working Directory", symbol: "terminal", text: optionalStringBinding($repository.workingDirectory))
+            labeledField("GitHub Token Environment Variable", symbol: "key.horizontal", text: optionalStringBinding($repository.githubTokenEnvVar))
+            Picker("Fallback Version Format", selection: $repository.versionStrategy) {
+                Text("Short SHA").tag(RepositoryConfiguration.VersionStrategy.shortSHA)
+                Text("SHA + Timestamp").tag(RepositoryConfiguration.VersionStrategy.shortSHATimestamp)
+                Text("Date + SHA").tag(RepositoryConfiguration.VersionStrategy.dateAndShortSHA)
+            }
+            Divider()
+            settingsHeading("Discord Notifications", icon: "message.badge")
+            labeledField("Webhook URL", symbol: "link", text: optionalStringBinding(notifications.discordWebhookURL))
+            Toggle("Notify after publishing", isOn: notifications.postOnSuccess)
+            Toggle("Notify when a build fails", isOn: notifications.postOnFailure)
+            Divider()
+            Button("Remove App from ShipHook…", systemImage: "trash", role: .destructive, action: onDeleteRequested)
+                .foregroundStyle(.red)
+        }
+        .serverSection()
+    }
+
+    private func settingsHeading(_ title: String, icon: String) -> some View {
+        Label(title, systemImage: icon).font(.headline).accessibilityAddTraits(.isHeader)
     }
 
     private var buildModeBinding: Binding<RepositoryConfiguration.BuildMode> {
@@ -2333,77 +1839,6 @@ private struct RepositoryEditor: View {
         )
     }
 
-    private var appcastURLBinding: Binding<String> {
-        Binding(
-            get: {
-                let configuredValue = repository.sparkle?.appcastURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if !configuredValue.isEmpty {
-                    return configuredValue
-                }
-                return appState.defaultAppcastURL(owner: repository.owner, repo: repository.repo) ?? ""
-            },
-            set: { newValue in
-                var sparkle = repository.sparkle ?? .default
-                sparkle.appcastURL = newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : newValue
-                repository.sparkle = sparkle
-            }
-        )
-    }
-
-    private var statusColor: Color {
-        switch runtimeState.activity {
-        case .idle:
-            return .secondary
-        case .polling:
-            return .cyan
-        case .building:
-            return .orange
-        case .succeeded:
-            return .green
-        case .failed:
-            return .red
-        }
-    }
-
-    private var primaryStatusTint: Color {
-        if !repository.isEnabled {
-            return pausedAccentColor
-        }
-        switch runtimeState.activity {
-        case .idle:
-            return .primary
-        case .polling, .building, .succeeded, .failed:
-            return statusColor
-        }
-    }
-
-    private var pausedAccentColor: Color {
-        .orange
-    }
-
-    private var buildPhaseLabel: String {
-        switch runtimeState.buildPhase {
-        case .idle:
-            return "Idle"
-        case .queued:
-            return "Queued"
-        case .syncing:
-            return "Syncing Repository"
-        case .planningRelease:
-            return "Planning Release"
-        case .building:
-            return "Building"
-        case .archiving:
-            return "Archiving"
-        case .signing:
-            return "Signing"
-        case .notarizing:
-            return ShipHookLocale.notarising
-        case .publishing:
-            return "Publishing"
-        }
-    }
-
     private func phaseProgress(for phase: RepositoryBuildPhase, detail: String?) -> (current: Double, total: Double, label: String) {
         switch phase {
         case .idle:
@@ -2434,14 +1869,9 @@ private struct RepositoryEditor: View {
         )
     }
 
-    @ViewBuilder
-    private func grid<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            content()
-        }
-    }
-
-    private func labeledField(_ title: String, symbol: String, text: Binding<String>, axis: Axis = .horizontal) -> some View {
+    private func labeledField(
+        _ title: String, symbol: String, text: Binding<String>, axis: Axis = .horizontal, prompt: String? = nil
+    ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Label(title, systemImage: symbol)
                 .font(.caption.weight(.semibold))
@@ -2451,30 +1881,11 @@ private struct RepositoryEditor: View {
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(3...8)
             } else {
-                TextField(title, text: text)
+                TextField(title, text: text, prompt: prompt.map { Text($0) })
                     .textFieldStyle(.roundedBorder)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func summaryGrid(rows: [(String, String, String)]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: row.2)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 18)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(row.0)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(row.1.isEmpty ? "Not set" : row.1)
-                            .textSelection(.enabled)
-                    }
-                }
-            }
-        }
     }
 
     private func chooseBetaIcon() {
@@ -2565,13 +1976,13 @@ private struct RepositoryEditor: View {
         switch suggestion.action {
         case .recloneRepository:
             try? appState.recloneRepository(repository.id)
-        case .openSigningSettings, .openRepositoryConfiguration:
-            selectedTab = .configuration
-            showBuildAutomation = true
-            showSparkleSettings = true
+        case .openSigningSettings:
+            onOpenSettings(.signing)
+        case .openRepositoryConfiguration:
+            showBuildPaths = true
+            onOpenSettings(.build)
         case .openGeneralSettings:
-            selectedTab = .configuration
-            showRepositorySetup = true
+            openApplicationSettings()
         }
     }
 
@@ -3268,68 +2679,6 @@ private struct RepositoryEditor: View {
             return "Not refreshed yet"
         }
         return "Updated \(date.formatted(date: .omitted, time: .shortened))"
-    }
-}
-
-private func repositoryStatusSymbol(for activity: RepositoryActivity) -> String {
-    switch activity {
-    case .idle:
-        return "minus.circle.fill"
-    case .polling:
-        return "arrow.clockwise.circle.fill"
-    case .building:
-        return "gearshape.2.fill"
-    case .succeeded:
-        return "checkmark.circle.fill"
-    case .failed:
-        return "xmark.octagon.fill"
-    }
-}
-
-private struct GlassSegmentedControl<Selection: Hashable>: View {
-    @Binding var selection: Selection
-    let options: [(Selection, String)]
-
-    var body: some View {
-        HStack(spacing: 8) {
-            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
-                let isSelected = option.0 == selection
-
-                HStack(spacing: 6) {
-                    if isSelected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.caption.weight(.bold))
-                    }
-                    Text(option.1)
-                        .font(.subheadline.weight(.semibold))
-                }
-                .foregroundStyle(isSelected ? .primary : .secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(isSelected ? AnyShapeStyle(.thickMaterial) : AnyShapeStyle(.thinMaterial.opacity(0.22)))
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(isSelected ? .white.opacity(0.34) : .white.opacity(0.08))
-                        .allowsHitTesting(false)
-                }
-                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .onTapGesture {
-                    withAnimation(.snappy(duration: 0.18)) {
-                        selection = option.0
-                    }
-                }
-            }
-        }
-        .padding(6)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(.white.opacity(0.08))
-                .allowsHitTesting(false)
-        }
     }
 }
 

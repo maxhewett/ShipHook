@@ -15,12 +15,20 @@ xcodebuild -list -project ~/Builds/YourApp/YourApp.xcodeproj</code></pre>
 <h2 id="add-repository">Add a repository</h2>
 <ol>
   <li>Create a dedicated checkout on the build Mac. Keep your day-to-day edits in a separate clone because the agent syncs its checkout to the configured remote branch.</li>
-  <li>Open ShipHook, select <strong>Add Repository</strong>, then <strong>Browse…</strong> and choose the checkout. Verify the detected GitHub owner, repository and source branch.</li>
-  <li>Choose the shared Archive scheme for the app. If the repo contains multiple independently distributed apps, select a scheme per app and check the release namespace, tag prefix and appcast URL for each entry.</li>
+  <li>In ShipHook Server, select <strong>Add App</strong> and browse to the checkout. In the web dashboard, use <strong>Add Repository</strong>, enter the existing checkout’s path on the build Mac, and click <strong>Inspect Checkout</strong>. Verify the detected GitHub owner, repository and source branch.</li>
+  <li>Choose the shared Archive scheme for the app. For independently distributed apps in one Xcode project, select a scheme per app, then use <strong>Target</strong> in the project header to check each target’s release namespace, tag prefix and appcast URL.</li>
   <li>In the repository’s signing settings, choose the Developer ID Application identity, team, and notarisation profile. Confirm the scheme, artifact path and publishing branch.</li>
   <li>Start in manual release mode. Save the repository, create a project token in the dashboard, and use <a href="/wiki/developer/">Build for Testing</a> to verify a signed ZIP privately.</li>
 </ol>
-<aside class="callout"><strong>Manual release mode</strong><p>Check Now can build and publish if the branch has a buildable update. Use a private developer job when the goal is to inspect a signed artifact before releasing.</p></aside>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/dashboard-add.jpg"><img src="/assets/media/dashboard-add.jpg" width="1680" height="1073" alt="The dashboard’s Add Repository dialog, with options to use GitHub or inspect a checkout path on the build Mac" loading="lazy"></a>
+  <figcaption>Use Inspect Checkout when the repository is already cloned on the build Mac.</figcaption>
+</figure>
+<aside class="callout"><strong>Manual release mode</strong><p>In ShipHook Server, use <strong>Check GitHub</strong> to inspect the branch or <strong>Build &amp; Publish…</strong> to publish an eligible update. Use a private Developer job to inspect a signed artifact before releasing.</p></aside>
 <h2 id="automation">Enable recurring releases</h2>
 <p>Switch the repository to automated mode when new eligible commits on its source branch should trigger releases. Set the polling interval, generated data retention and automatic pause behaviour in settings. Enable Launch at Login for a Mac that stays signed in. Keep the build user’s keychain available across restarts and test the first release after changing Xcode, credentials or signing settings.</p>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/dashboard-automation.jpg"><img src="/assets/media/dashboard-automation.jpg" width="1680" height="1073" alt="The dashboard’s Automation settings showing Launch ShipHook at login, the dashboard port and the current URL" loading="lazy"></a>
+  <figcaption>Once the dashboard is reachable, open the gear menu and choose Automation to review login and dashboard settings.</figcaption>
+</figure>
 <p>ShipHook stores its main configuration at <code>~/Library/Application Support/ShipHook/config.json</code>. Review logs in the app or dashboard, and back up configuration and signing material according to your team’s process.</p>

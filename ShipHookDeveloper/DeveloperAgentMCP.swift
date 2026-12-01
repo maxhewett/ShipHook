@@ -8,7 +8,7 @@ enum DeveloperAgentMCP {
         let kind: Kind
 
         enum Kind {
-            case text
+            case text, optionalText
             case choice([String], defaultValue: String? = nil)
             case integer(ClosedRange<Int>)
             case files
@@ -26,14 +26,17 @@ enum DeveloperAgentMCP {
         }
 
         var required: Bool {
-            if case .integer = kind { return false }
+            switch kind {
+            case .integer, .optionalText: return false
+            default: break
+            }
             return defaultValue == nil
         }
 
         var schema: [String: Any] {
             var result: [String: Any] = ["description": description]
             switch kind {
-            case .text:
+            case .text, .optionalText:
                 result["type"] = "string"
             case let .choice(options, value):
                 result["type"] = "string"
@@ -58,7 +61,7 @@ enum DeveloperAgentMCP {
                 throw invalidParameter
             }
             switch kind {
-            case .text:
+            case .text, .optionalText:
                 if let text = value as? String { return [text] }
             case let .choice(options, _):
                 if let text = value as? String, options.contains(text) { return [text] }
@@ -134,14 +137,19 @@ enum DeveloperAgentMCP {
         Tool("build-log", "Read the latest release-pipeline status and log tail, with a publish-scoped connection."),
         Tool("jobs", "List Developer build jobs visible to this connection."),
         Tool("job", "Read a single build job and its terminal or in-progress state.", [job]),
+        Tool("wait", "Wait for a job to finish. Supply a short timeout to keep the tool call responsive.",
+             [job, Argument("timeout_seconds", "Maximum wait in seconds.", .integer(1...3600))]),
         Tool("log", "Read a build job's log tail and diagnostics.", [job]),
+        Tool("release-source", "Read the current source commit for the configured GitHub release branch."),
         Tool("check", "Ask the build Mac to check GitHub without building or publishing.", readOnly: false),
         Tool("build", "Start a private preview (ad hoc) or test (signed and notarized) build.", [
             Argument("action", "Private build mode.", .choice(["preview", "test"])), branch, sha
         ], readOnly: false),
         Tool("download", "Save a completed private build to a new ZIP path.", [job, Argument("output", "New local ZIP file path.")], readOnly: false),
         Tool("publish", "Prepare a release request for human approval in the Mac app. Does not submit a build or publish.", [
-            Argument("action", "Release channel.", .choice(["beta", "stable"])), branch, sha
+            Argument("action", "Release channel.", .choice(["beta", "stable"])),
+            Argument("branch", "Optional release branch. Supply commit as well to pin it.", .optionalText),
+            Argument("commit", "Optional full release SHA. Omit both branch and commit to use the current GitHub release source.", .optionalText)
         ], readOnly: false),
         Tool("publish-requests", "List this project's pending release requests."),
         Tool("run", "Upload uncommitted source to the build Mac for a private build.", [branch, head], readOnly: false),

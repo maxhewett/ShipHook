@@ -1,6 +1,10 @@
 <p class="lede">Use the build agent’s API to read status and integrate with CI. Open <code>/api</code> on the agent for its interactive reference.</p>
 <h2 id="authenticate">Authenticate requests</h2>
 <p>In the web dashboard, create a scoped API token under <strong>Account &amp; Security</strong> or on the agent’s <code>/api</code> page. Store it in your runner’s secret store. Pass it as a bearer token over HTTPS outside loopback.</p>
+<figure class="wiki-screenshot wiki-detail">
+  <a href="/assets/media/dashboard-api-token.jpg"><img src="/assets/media/dashboard-api-token.jpg" width="1680" height="1468" alt="Close-up of API Access with a token name, optional expiry and separate scope checkboxes" loading="lazy"></a>
+  <figcaption>In API Access, tick Status for a read-only status check. Add Build only if the runner will trigger builds.</figcaption>
+</figure>
 <pre><code>curl --fail-with-body \
   -H "Authorization: Bearer $SHIPHOOK_TOKEN" \
   https://build-dashboard.example.com/api/v1/status</code></pre>
@@ -21,6 +25,13 @@
 <p>The build endpoint checks for buildable work and can publish according to repository settings. Use the repository ID returned by the API. Build, pull, restart and token operations are recorded in the agent’s audit log.</p>
 <h2 id="developer-jobs">Developer jobs</h2>
 <p>With a project token, read <code>GET /api/v1/developer/project</code>, <code>/status</code>, <code>/releases</code> and <code>/jobs</code>. The <code>/build-log</code> endpoint requires publish permission and returns the latest release-pipeline log. <code>POST /api/v1/developer/check</code> inspects the configured branch on GitHub without publishing.</p>
-<p>To queue a job, post <code>repositoryID</code>, <code>branch</code>, the full Git commit SHA as <code>commit</code> and an <code>action</code> of <code>preview</code>, <code>test</code>, <code>beta</code> or <code>stable</code> to the jobs endpoint. Poll for a terminal state, then fetch job logs or the private-build ZIP by job ID. A matching job request sent while the original is queued or running returns that existing job.</p>
+<p>To queue a job, send <code>POST /api/v1/developer/jobs</code> with <code>repositoryID</code>, <code>branch</code>, the full Git commit SHA as <code>commit</code>, and an <code>action</code> from the table. Read <code>GET /api/v1/developer/jobs</code> until the job finishes. Use <code>GET /api/v1/developer/log?id=JOB_ID</code> for its log or <code>GET /api/v1/developer/download?id=JOB_ID</code> for a private build ZIP. A matching request returns the existing job while it is queued or running.</p>
+<table><thead><tr><th scope="col">Action</th><th scope="col">In ShipHook Developer</th><th scope="col">Result</th></tr></thead><tbody>
+<tr><th scope="row"><code>preview</code></th><td>Build Preview</td><td>Private, ad hoc signed ZIP</td></tr>
+<tr><th scope="row"><code>test</code></th><td>Build for Testing</td><td>Private, Developer ID signed and notarised ZIP</td></tr>
+<tr><th scope="row"><code>beta</code></th><td>Publish Beta</td><td>Beta release</td></tr>
+<tr><th scope="row"><code>stable</code></th><td>Publish Stable</td><td>Stable release</td></tr>
+</tbody></table>
+<p>Direct HTTP calls with a publish-scoped token can publish immediately. The upcoming Developer update adds in-app approval for CLI and MCP release requests. <strong>Run Working Copy</strong> uses <code>POST /api/v1/developer/run</code> and requires ShipHook Server 2.0 or later.</p>
 <p>For a local project in ShipHook Developer, see the <a href="/wiki/agents/">agent CLI guide</a>.</p>
 <p>See the repository reference for token creation, archive chunking, permissions and error behaviour. <a href="https://github.com/maxhewett/ShipHook/blob/main/API.md">ShipHook API reference</a></p>

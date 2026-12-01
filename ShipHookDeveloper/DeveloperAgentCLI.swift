@@ -7,6 +7,10 @@ enum ShipHookDeveloperEntry {
     @MainActor
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments == ["--help"] || arguments == ["-h"] {
+            print(DeveloperAgentCLI.usage)
+            return
+        }
         guard let mode = arguments.first, mode == "--cli" || mode == "--mcp" else {
             ShipHookDeveloperApp.main()
             return
@@ -30,7 +34,8 @@ struct DeveloperAgentPermissions: Codable, Equatable, Sendable {
 
 enum DeveloperAgentCLI {
     private enum Command: String {
-        case status, check, jobs, job, wait, log, download, build, publish, run, stop, releases
+        case status, check, jobs, job, wait, watch, log, download, build, publish, run, stop, releases
+        case releaseSource = "release-source"
         case buildLog = "build-log"
         case publishRequests = "publish-requests"
         case releaseChanges = "release-changes"
@@ -50,21 +55,23 @@ enum DeveloperAgentCLI {
         }
     }
 
-    private static let usage = """
+    static let usage = """
     ShipHook Developer --cli <command>
 
       projects
       status <project-id>
       check <project-id>
+      release-source <project-id>
       releases <project-id>
       build-log <project-id>
       jobs <project-id>
       job <project-id> <job-id>
       wait <project-id> <job-id> [timeout-seconds]
+      watch <project-id> <job-id> [timeout-seconds]
       log <project-id> <job-id>
       download <project-id> <job-id> <zip-path>
       build <project-id> <preview|test> <branch> <full-commit-sha>
-      publish <project-id> <beta|stable> <branch> <full-commit-sha>
+      publish <project-id> <beta|stable> [<branch> <full-commit-sha>]
       publish-requests <project-id>
       release-changes <project-id>
       run <project-id> <branch> <expected-head>
@@ -87,8 +94,11 @@ enum DeveloperAgentCLI {
       git-push <project-id> <confirmation-from-review>
 
     Enable local agent access and any additional permissions in Server Status.
-    Commands return JSON on stdout (also accept --json). Errors are JSON on stderr.
-    Publish requests are approved in the app. Use --mcp for MCP over stdio.
+    Run projects to find an enabled project ID. Commands return JSON on stdout.
+    Watch streams one JSON line per change, including the terminal job state.
+    Publish uses the configured GitHub release branch if the branch and SHA are omitted.
+    Approve publish requests in the app, then find the job in jobs and watch it by job ID.
+    Use --mcp for MCP over stdio.
     """
 
     private struct ProjectSummary: Encodable {
@@ -200,12 +210,20 @@ enum DeveloperAgentCLI {
         var arguments = rawArguments
         if arguments.first == "--json" { arguments.removeFirst() }
         else if arguments.last == "--json" { arguments.removeLast() }
-        if arguments.isEmpty || arguments == ["help"] || arguments == ["--help"] {
+        if arguments.isEmpty || arguments == ["help"] || arguments == ["--help"] || arguments == ["-h"] {
             print(usage)
             return 0
         }
         do {
-            try writeLine(await execute(arguments), to: .standardOutput)
+            let result = try await execute(arguments) { job in
+                try writeLine(encode(job), to: .standardOutput)
+            }
+            try writeLine(result, to: .standardOutput)
+            if arguments.first == Command.watch.rawValue {
+                struct ResultState: Decodable { let state: DeveloperJob.State }
+                let state = try JSONDecoder().decode(ResultState.self, from: result).state
+                if state == .failed || state == .cancelled { return 1 }
+            }
             return 0
         } catch {
             try? writeLine(encode(["error": error.localizedDescription]), to: .standardError)
@@ -213,7 +231,7 @@ enum DeveloperAgentCLI {
         }
     }
 
-    static func execute(_ arguments: [String]) async throws -> Data {
+    static func execute(_ arguments: [String], onUpdate: ((DeveloperJob) throws -> Void)? = nil) async throws -> Data {
         let data = UserDefaults.standard.data(forKey: SavedDeveloperProject.defaultsKey) ?? Data("[]".utf8)
         let projects = try JSONDecoder().decode([SavedDeveloperProject].self, from: data).filter { $0.agentAccess == true }
         if arguments == ["projects"] { return try encode(projects.map(ProjectSummary.init)) }
@@ -228,7 +246,7 @@ enum DeveloperAgentCLI {
         if command.rawValue.hasPrefix("git-") {
             return try await executeGit(command, input: input, saved: saved)
         }
-        return try await executeServer(command, input: input, saved: saved)
+        return try await executeServer(command, input: input, saved: saved, onUpdate: onUpdate)
     }
 
     private static func executeGit(_ command: Command, input: [String], saved: SavedDeveloperProject) async throws -> Data {
@@ -344,7 +362,8 @@ enum DeveloperAgentCLI {
         }
     }
 
-    private static func executeServer(_ command: Command, input: [String], saved: SavedDeveloperProject) async throws -> Data {
+    private static func executeServer(_ command: Command, input: [String], saved: SavedDeveloperProject,
+                                      onUpdate: ((DeveloperJob) throws -> Void)?) async throws -> Data {
         if [.run, .stop, .importArchive].contains(command), saved.agentPermissions?.localBuilds != true {
             throw DeveloperJobError("Enable agents to send working copies and Xcode archives in Server Status for this project.")
         }
@@ -376,6 +395,13 @@ enum DeveloperAgentCLI {
         case .buildLog:
             guard input.isEmpty else { throw invalidArguments() }
             return try await encode(api.buildLog())
+        case .releaseSource:
+            guard input.isEmpty else { throw invalidArguments() }
+            let project = try await loadProject(api, saved: saved)
+            guard project.canPublish, project.supportsReleaseSource == true else {
+                throw DeveloperJobError("Reading the release source requires publish access and an updated ShipHook Server.")
+            }
+            return try await encode(api.releaseSource())
         case .build:
             let request = try jobRequest(input, saved: saved, actions: [.preview, .test])
             return try await encode(api.submit(request))
@@ -383,8 +409,17 @@ enum DeveloperAgentCLI {
             if input.last == "--confirm" {
                 throw DeveloperJobError("Publish approval has moved to the Mac app. Run publish without --confirm to create a request.")
             }
-            let request = try jobRequest(input, saved: saved, actions: [.beta, .stable])
             let project = try await loadProject(api, saved: saved)
+            let request: DeveloperJobRequest
+            if input.count == 1, let action = DeveloperJobAction(rawValue: input[0]), action == .beta || action == .stable {
+                guard project.canPublish, project.supportsReleaseSource == true else {
+                    throw DeveloperJobError("Automatic release source selection requires publish access and an updated ShipHook Server. You can supply the branch and commit explicitly.")
+                }
+                let source = try await api.releaseSource()
+                request = try jobRequest([action.rawValue, source.branch, source.commit], saved: saved, actions: [.beta, .stable])
+            } else {
+                request = try jobRequest(input, saved: saved, actions: [.beta, .stable])
+            }
             guard project.canPublish, project.releaseBranch == request.branch else {
                 throw DeveloperJobError("Use the configured release branch and a server connection with publish permission.")
             }
@@ -419,8 +454,8 @@ enum DeveloperAgentCLI {
             let project = try await loadProject(api, saved: saved)
             guard project.canImportArchive else { throw DeveloperJobError("This server connection has no Xcode archive import permission.") }
             return try await encode(api.importArchive(fileURL(input[0])) { _ in })
-        case .job, .wait, .log, .download, .stop:
-            return try await executeJobCommand(command, input: input, api: api)
+        case .job, .wait, .watch, .log, .download, .stop:
+            return try await executeJobCommand(command, input: input, api: api, onUpdate: onUpdate)
         default:
             throw invalidArguments()
         }
@@ -441,17 +476,24 @@ enum DeveloperAgentCLI {
         return DeveloperJobRequest(repositoryID: saved.projectID, branch: branch, commit: commit, action: action)
     }
 
-    private static func executeJobCommand(_ command: Command, input: [String], api: DeveloperAPI) async throws -> Data {
+    private static func executeJobCommand(_ command: Command, input: [String], api: DeveloperAPI,
+                                          onUpdate: ((DeveloperJob) throws -> Void)?) async throws -> Data {
         guard let argument = input.first, let id = UUID(uuidString: argument) else { throw invalidArguments() }
         switch command {
-        case .wait:
-            guard input.count <= 2, let timeout = input.count == 2 ? Int(input[1]) : 120,
+        case .wait, .watch:
+            let defaultTimeout = command == .watch ? 3600 : 120
+            guard input.count <= 2, let timeout = input.count == 2 ? Int(input[1]) : defaultTimeout,
                   (1...3600).contains(timeout) else { throw invalidArguments() }
             let clock = ContinuousClock()
             let deadline = clock.now + .seconds(timeout)
+            var lastUpdate: DeveloperJob?
             while true {
                 let job = try await lookupJob(id, api: api)
                 if job.state.isFinished { return try encode(job) }
+                if command == .watch, job != lastUpdate {
+                    try onUpdate?(job)
+                    lastUpdate = job
+                }
                 guard clock.now < deadline else { throw DeveloperJobError("The job is still active. Use job or wait to check again.") }
                 try await clock.sleep(until: min(deadline, clock.now + .seconds(2)))
             }

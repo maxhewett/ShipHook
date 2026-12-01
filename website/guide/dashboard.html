@@ -6,7 +6,7 @@
   <li>Open the invitation and set a password. Use the dashboard to inspect repository status, recent builds, logs and releases. Use <strong>Account &amp; Security</strong> for admin invitations, passkeys and tokens.</li>
 </ol>
 <figure class="wiki-screenshot">
-  <a href="/assets/media/dashboard.jpg"><img src="/assets/media/dashboard.jpg" width="1680" height="1120" alt="ShipHook web dashboard showing repository status, release channel and build progress" loading="lazy"></a>
+  <a href="/assets/media/dashboard.jpg"><img src="/assets/media/dashboard.jpg" width="1680" height="1073" alt="ShipHook web dashboard showing repository status, release channel and build progress" loading="lazy"></a>
   <figcaption>Choose a repository to see its status. Open Builds &amp; Releases for build history and published versions. <a href="/assets/media/dashboard-light.jpg">View in light mode</a>.</figcaption>
 </figure>
 <h2 id="remote-access">Connect from another Mac</h2>
@@ -14,6 +14,12 @@
 <p>For direct access on a trusted private network, enter the build Mac’s private IPv4 address under <strong>Settings → Automation → Web Dashboard</strong>. Click <strong>Apply</strong>, save, and use the displayed address from ShipHook Developer.</p>
 <p>The public ShipHook landing page and wiki use their own hostname and origin. Give your build agent a separate dashboard hostname so project access and public documentation can be managed independently.</p>
 <p><a href="https://developers.cloudflare.com/tunnel/reference/origin-parameters/">Cloudflare Tunnel origin settings</a></p>
+<h2 id="passkeys">Sign in with a passkey</h2>
+<p>Sign in with your web account and open <strong>Account &amp; Security → Passkeys → Add Passkey</strong>. Complete the browser prompt with a supported authenticator, such as Touch ID backed by iCloud Keychain. Use the same dashboard address when signing in again. Passkeys work on localhost or an HTTPS origin matching the dashboard’s configured public address.</p>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/dashboard-access.jpg"><img src="/assets/media/dashboard-access.jpg" width="1680" height="1073" alt="Account and Security showing the signed-in account, Add Passkey, administrators and the ShipHook Developer token form" loading="lazy"></a>
+  <figcaption>Open Account &amp; Security from the account icon in the dashboard toolbar. Add Passkey is in the account panel, and registered passkeys appear alongside it.</figcaption>
+</figure>
 <h2 id="developer-approval">Approve a Developer connection</h2>
 <ol>
   <li>Start <strong>Add Project</strong> or <strong>Sign In with Browser</strong> in ShipHook Developer. Sign in to the build Mac’s dashboard and match the approval code to the one in the Mac app.</li>

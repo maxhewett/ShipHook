@@ -13,11 +13,19 @@
 <h2 id="notes">Publish release notes and deltas</h2>
 <p>ShipHook can turn the triggering commit title and body into notes. For curated notes, enable <strong>Use existing versioned release notes file when present</strong> and commit <code>docs/release-notes/&lt;version&gt;.html</code> or the equivalent beta or namespaced path. Sparkle shows the appcast’s HTML notes. The bundled script also prepares a plain-text or Markdown body for GitHub, or accepts explicit notes via <code>--github-release-notes</code>.</p>
 <p>To enable delta updates, retain older ZIPs in the configured release-artifacts directory, keep app bundle names and signing consistent, and use a Sparkle tool that supports delta generation. ShipHook can continue with full updates when the available tool lacks delta support.</p>
+<h2 id="rollback">Withdraw a published release</h2>
+<p>In the dashboard’s <strong>Builds &amp; Releases</strong> view, choose the app and channel, then use <strong>Rollback</strong> on the release you want to withdraw. ShipHook removes the release from that appcast and deletes its GitHub release and tag. Copies already installed stay on their installed version. Publish a fixed build with a higher build number to update them through Sparkle.</p>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/dashboard-explorer.jpg"><img src="/assets/media/dashboard-explorer.jpg" width="1680" height="1073" alt="Release Explorer for Tidal Notes showing a stable release and its Rollback action" loading="lazy"></a>
+  <figcaption>Choose the app in the sidebar and open Builds &amp; Releases → Explore Releases. Check the tag and channel before choosing Rollback.</figcaption>
+</figure>
+<h2 id="webhooks">Send build notifications to Discord</h2>
+<p>Enter a Discord webhook URL in the repository’s notification settings. Enable successful-publish or failed-build messages as needed. Failed webhook deliveries appear in the log. Use the <a href="/wiki/api/">build API</a> to trigger work from an external service.</p>
 <h2 id="verify-release">Verify a release end to end</h2>
 <ol>
   <li>Check that the GitHub release points to the intended source SHA and contains the expected archive. Verify the tag and the prerelease flag for beta.</li>
   <li>Open the live Pages appcast. Confirm the newest item has the right version, a reachable enclosure, a Sparkle signature and the expected notes URL.</li>
   <li>Use an older signed build of your app to check for updates from the intended feed. Verify that it installs and launches the new version.</li>
-  <li>Keep the <code>[shiphook skip]</code> marker in generated appcast commits so polling skips them.</li>
+  <li>ShipHook uses <code>[shiphook skip]</code> in generated appcast commits. Polling also accepts <code>[skip shiphook]</code>.</li>
 </ol>
 <p><a href="https://sparkle-project.org/documentation/publishing/">Sparkle’s publishing reference</a></p>

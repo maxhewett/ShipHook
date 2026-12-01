@@ -6,6 +6,7 @@ import UserNotifications
 struct ShipHookDeveloperApp: App {
     @NSApplicationDelegateAdaptor(ArchiveHandoffDelegate.self) private var handoff
     @StateObject private var session = DeveloperSession()
+    @StateObject private var githubAccounts = DeveloperGitHubAccounts()
     @StateObject private var updater = AppUpdater()
 
     #if DEBUG && SHIPHOOK_MEDIA
@@ -14,11 +15,10 @@ struct ShipHookDeveloperApp: App {
 
     var body: some Scene {
         Window("ShipHook Developer", id: "developer") {
-            DeveloperView(handoff: handoff, session: session)
+            DeveloperView(handoff: handoff, session: session, githubAccounts: githubAccounts)
                 .frame(minWidth: 830, minHeight: 570)
                 #if DEBUG && SHIPHOOK_MEDIA
                 .preferredColorScheme(.light)
-                .allowsHitTesting(false)
                 #endif
         }
         .windowToolbarStyle(.unifiedCompact(showsTitle: false))
@@ -32,7 +32,7 @@ struct ShipHookDeveloperApp: App {
         #endif
 
         Settings {
-            DeveloperPushSettings(session: session)
+            DeveloperPushSettings(session: session, githubAccounts: githubAccounts)
         }
 
         #if !(DEBUG && SHIPHOOK_MEDIA)
@@ -46,6 +46,7 @@ struct ShipHookDeveloperApp: App {
 private struct DeveloperPushSettings: View {
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var session: DeveloperSession
+    @ObservedObject var githubAccounts: DeveloperGitHubAccounts
     @AppStorage(DeveloperPushOptions.versionKey) private var checkVersions = true
     @AppStorage(DeveloperPushOptions.monitoringKey) private var warnAboutMonitoring = true
     @AppStorage(DeveloperPushOptions.integrateKey) private var integrateFeedCommits = true
@@ -67,7 +68,13 @@ private struct DeveloperPushSettings: View {
                     Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) }
                 }
             }
-            DeveloperGitHubSettings()
+            Section("GitHub") {
+                LabeledContent("Account", value: githubAccounts.activeLabel)
+                Button("Manage GitHub Accounts…") {
+                    session.showGitHubAccounts = true
+                    openWindow(id: "developer")
+                }
+            }
             Section("Push") {
                 Toggle("Check app versions and build numbers", isOn: $checkVersions)
                 Toggle("Warn before pushing to a monitored branch", isOn: $warnAboutMonitoring)
@@ -82,44 +89,247 @@ private struct DeveloperPushSettings: View {
     }
 }
 
-private struct DeveloperGitHubSettings: View {
-    @AppStorage(DeveloperGitHubCredentials.revisionKey) private var revision = ""
-    @State private var token = ""
-    @State private var hasToken = false
-    @State private var error: String?
+@MainActor
+final class DeveloperGitHubAccounts: ObservableObject {
+    @Published private(set) var stored = DeveloperGitHubCredentials.accounts()
+    @Published private(set) var systemProfile: DeveloperGitHubProfile?
+    @Published private(set) var hasLegacyToken = DeveloperGitHubCredentials.legacyToken() != nil
+    @Published private(set) var isAdding = false
+    @Published var error: String?
 
-    var body: some View {
-        Section("GitHub") {
-            SecureField(hasToken ? "Replacement personal access token" : "Personal access token (optional)", text: $token)
-                .onSubmit(save)
-            HStack {
-                Button("Save Token", action: save).disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                if hasToken {
-                    Button("Remove Token") {
-                        DeveloperGitHubCredentials.forget()
-                        hasToken = DeveloperGitHubCredentials.load() != nil
-                        error = hasToken ? "Could not remove the GitHub token from Keychain." : nil
-                        if !hasToken { revision = UUID().uuidString }
-                    }
-                }
-            }
-            Text(error ?? (hasToken ? "Token saved in Keychain. Developer uses HTTPS for GitHub operations."
-                            : "Developer uses your existing SSH, Git credential helper, or GitHub CLI sign-in."))
-                .font(.caption).foregroundStyle(error == nil ? Color.secondary : Color.orange)
+    private var checkingSystemProfile = false
+    private var migrating = false
+
+    var activeProfile: DeveloperGitHubProfile? {
+        switch stored.selection {
+        case .legacy: hasLegacyToken ? nil : systemProfile
+        case .system: systemProfile
+        case .account: stored.activeProfile
         }
-        .onAppear { hasToken = DeveloperGitHubCredentials.load() != nil }
     }
 
-    private func save() {
-        guard !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    var activeLabel: String {
+        if let activeProfile { return "@\(activeProfile.login)" }
+        return stored.selection == .legacy && hasLegacyToken ? "Previously Saved Token" : "Local Git Credentials"
+    }
+
+    var usesSystemCredentials: Bool {
+        stored.selection == .system || (stored.selection == .legacy && !hasLegacyToken)
+    }
+
+    func refreshSystemProfile() async {
+        guard !checkingSystemProfile else { return }
+        checkingSystemProfile = true
+        defer { checkingSystemProfile = false }
+        systemProfile = await Task.detached(priority: .utility) { DeveloperGit.systemGitHubProfile() }.value
+    }
+
+    func migrateLegacyToken() async {
+        guard !migrating, !isAdding, stored.selection == .legacy,
+              let token = DeveloperGitHubCredentials.legacyToken() else { return }
+        migrating = true
+        defer { migrating = false }
         do {
-            try DeveloperGitHubCredentials.save(token)
-            token = ""
-            hasToken = true
-            error = nil
-            revision = UUID().uuidString
+            let profile = try await DeveloperGitHubCredentials.profile(for: token)
+            guard !Task.isCancelled, !isAdding, stored.selection == .legacy,
+                  DeveloperGitHubCredentials.legacyToken() == token else { return }
+            stored = try DeveloperGitHubCredentials.save(token, for: profile, in: stored)
+            hasLegacyToken = DeveloperGitHubCredentials.legacyToken() != nil
+        } catch {
+            // Keep the saved token usable if GitHub or Keychain is temporarily unavailable.
+            if !Task.isCancelled, stored.selection == .legacy {
+                self.error = "Couldn’t look up the previous account. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    @discardableResult
+    func add(_ token: String, session: DeveloperSession) async -> Bool {
+        guard !isAdding else { return false }
+        isAdding = true
+        defer { isAdding = false }
+        error = nil
+        do {
+            let token = try DeveloperGitHubCredentials.validatedToken(token)
+            let profile = try await DeveloperGitHubCredentials.profile(for: token)
+            guard !session.gitBusy else { throw DeveloperJobError("Wait for the current Git operation to finish, then try again.") }
+            stored = try DeveloperGitHubCredentials.save(token, for: profile, in: stored)
+            hasLegacyToken = DeveloperGitHubCredentials.legacyToken() != nil
+            return true
         } catch {
             self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    func select(_ selection: DeveloperGitHubCredentials.Selection) {
+        if stored.selection != selection {
+            do {
+                stored = try DeveloperGitHubCredentials.select(selection, in: stored)
+                error = nil
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+        if selection == .legacy {
+            Task { await migrateLegacyToken() }
+        }
+    }
+
+    func forget(_ profile: DeveloperGitHubProfile? = nil) {
+        do {
+            if let profile {
+                stored = try DeveloperGitHubCredentials.forget(profile, in: stored)
+            } else {
+                stored = try DeveloperGitHubCredentials.forgetLegacy(in: stored)
+                hasLegacyToken = false
+            }
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct DeveloperGitHubAccountButton: View {
+    @ObservedObject var accounts: DeveloperGitHubAccounts
+    @ObservedObject var session: DeveloperSession
+    @State private var isPresented = false
+    @State private var isHovered = false
+
+    var body: some View {
+        Button {
+            isPresented.toggle()
+        } label: {
+            DeveloperAuthorAvatar(url: accounts.activeProfile?.avatarURL, size: 24)
+                .frame(width: 28, height: 28)
+                .background(isHovered || isPresented ? Color.primary.opacity(0.08) : .clear, in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel("GitHub Accounts")
+        .accessibilityValue(accounts.activeLabel)
+        .help("GitHub Accounts · \(accounts.activeLabel)")
+        .onChange(of: session.showGitHubAccounts, initial: true) { _, requested in
+            if requested {
+                isPresented = true
+                session.showGitHubAccounts = false
+            }
+        }
+        .popover(isPresented: $isPresented, arrowEdge: .top) {
+            DeveloperGitHubAccountPicker(accounts: accounts, session: session)
+        }
+    }
+}
+
+private struct DeveloperGitHubAccountPicker: View {
+    @ObservedObject var accounts: DeveloperGitHubAccounts
+    @ObservedObject var session: DeveloperSession
+    @State private var addingToken = false
+    @State private var token = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("GitHub Accounts").font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(accounts.stored.profiles) { profile in
+                        HStack(spacing: 4) {
+                            accountRow(profile.displayName, detail: "@\(profile.login)", avatar: profile.avatarURL,
+                                       selected: accounts.stored.selection == .account(profile.id)) {
+                                accounts.select(.account(profile.id))
+                            }
+                            Menu {
+                                Button("Remove Account", role: .destructive) { accounts.forget(profile) }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                            }
+                            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                            .accessibilityLabel("Manage @\(profile.login)")
+                        }
+                    }
+                    if accounts.hasLegacyToken {
+                        HStack(spacing: 4) {
+                            accountRow("Previously Saved Token", detail: nil, avatar: nil,
+                                       selected: accounts.stored.selection == .legacy) {
+                                accounts.select(.legacy)
+                            }
+                            Menu {
+                                Button("Remove Token", role: .destructive) { accounts.forget() }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                            }
+                            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                            .accessibilityLabel("Manage Previously Saved Token")
+                        }
+                    }
+                    accountRow("Local Git Credentials", detail: accounts.systemProfile.map { "GitHub CLI · @\($0.login)" },
+                               avatar: accounts.systemProfile?.avatarURL, selected: accounts.usesSystemCredentials) {
+                        accounts.select(.system)
+                    }
+                }
+                .disabled(accounts.isAdding || session.gitBusy)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: CGFloat(min(5, accounts.stored.profiles.count + (accounts.hasLegacyToken ? 2 : 1))) * 42)
+            Divider()
+            if addingToken {
+                SecureField("Personal access token", text: $token)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(addToken)
+                HStack {
+                    Link("Create a token", destination: URL(string: "https://github.com/settings/tokens")!)
+                        .font(.caption)
+                    Spacer()
+                    Button("Cancel") { addingToken = false; token = ""; accounts.error = nil }
+                        .disabled(accounts.isAdding)
+                    Button("Add Account", action: addToken)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(token.isEmpty || accounts.isAdding || session.gitBusy)
+                }
+                if accounts.isAdding {
+                    ProgressView("Checking account…").controlSize(.small)
+                }
+            } else {
+                Button("Add GitHub Account…", systemImage: "plus", action: { addingToken = true })
+                    .disabled(session.gitBusy)
+            }
+            if let error = accounts.error {
+                Text(error).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(width: 310)
+        .task { await accounts.refreshSystemProfile() }
+    }
+
+    private func accountRow(_ title: String, detail: String?, avatar: URL?, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                DeveloperAuthorAvatar(url: avatar, size: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.callout.weight(.medium)).lineLimit(1)
+                    if let detail { Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                }
+                Spacer(minLength: 2)
+                if selected { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+            }
+            .padding(6)
+            .background(selected ? Color.accentColor.opacity(0.10) : .clear, in: .rect(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func addToken() {
+        guard !token.isEmpty, !accounts.isAdding, !session.gitBusy else { return }
+        Task {
+            if await accounts.add(token, session: session) {
+                token = ""
+                addingToken = false
+            }
         }
     }
 }
@@ -216,6 +426,7 @@ final class DeveloperSession: ObservableObject {
     @Published private(set) var serverStatusError: String?
     @Published private(set) var releaseRequests: [DeveloperReleaseRequest] = []
     @Published var showConnections = false
+    @Published var showGitHubAccounts = false
     private var notifiedReleaseRequests: Set<UUID> = []
     private var lastProjectRefresh = Date.distantPast
     @Published private(set) var refreshError: String? {
@@ -425,6 +636,7 @@ final class DeveloperSession: ObservableObject {
         do {
             let latest = try await api.jobs()
             guard !Task.isCancelled, latestRefresh == refresh else { return }
+            notifyFinishedReleases(previous: jobs, latest: latest, projectName: project?.name)
             if jobs != latest { jobs = latest }
             if refreshError != nil { refreshError = nil }
         } catch {
@@ -594,13 +806,17 @@ final class DeveloperSession: ObservableObject {
 
     private func trackInBackground(_ api: DeveloperAPI) {
         guard jobs.contains(where: { !$0.state.isFinished }), backgroundTasks[api.token] == nil else { return }
+        let projectName = project?.name
         backgroundJobs[api.token] = jobs.filter { !$0.state.isFinished }
         backgroundTasks[api.token] = Task { [weak self] in
             while !Task.isCancelled, self != nil {
                 do {
                     try await Task.sleep(for: .seconds(3))
-                    let unfinished = try await api.jobs().filter { !$0.state.isFinished }
+                    let latest = try await api.jobs()
                     try Task.checkCancellation()
+                    let unfinished = latest.filter { !$0.state.isFinished }
+                    self?.notifyFinishedReleases(previous: self?.backgroundJobs[api.token] ?? [],
+                                                  latest: latest, projectName: projectName)
                     if unfinished.isEmpty {
                         self?.backgroundTasks.removeValue(forKey: api.token)
                         self?.backgroundJobs.removeValue(forKey: api.token)
@@ -618,6 +834,18 @@ final class DeveloperSession: ObservableObject {
         }
     }
 
+    private func notifyFinishedReleases(previous: [DeveloperJob], latest: [DeveloperJob], projectName: String?) {
+        let active = Set(previous.filter { !$0.state.isFinished && !$0.request.action.isPrivateBuild }.map(\.id))
+        for job in latest where active.contains(job.id) && job.state.isFinished {
+            let content = UNMutableNotificationContent()
+            content.title = "\(job.request.action.title) · \(job.state.rawValue.capitalized)"
+            let summary = job.detail.split(whereSeparator: \.isNewline).first ?? ""
+            content.body = [projectName, String(summary.prefix(180))].compactMap { $0 }.joined(separator: " · ")
+            let notification = UNNotificationRequest(identifier: "release-result-\(job.id)", content: content, trigger: nil)
+            Task { try? await UNUserNotificationCenter.current().add(notification) }
+        }
+    }
+
     private func updateMenuBarActivity() {
         let allJobs = jobs + backgroundJobs.values.flatMap { $0 }
         let activity: String?
@@ -625,8 +853,8 @@ final class DeveloperSession: ObservableObject {
             activity = jobActivity
         } else if refreshError != nil && jobs.contains(where: { !$0.state.isFinished }) {
             activity = "Waiting for build status"
-        } else if allJobs.contains(where: { $0.state == .running }) {
-            activity = "Build running"
+        } else if let running = allJobs.first(where: { $0.state == .running }) {
+            activity = running.stage?.title ?? running.detail
         } else if allJobs.contains(where: { $0.state == .queued }) {
             activity = "Build queued"
         } else if serverStatus?.isBusy == true {
@@ -710,6 +938,11 @@ struct DeveloperView: View {
         var id: [String] { [server, projectID] }
     }
 
+    private struct ArchiveTarget: Equatable {
+        let server: String
+        let projectID: String
+    }
+
     private enum WorkspacePane: Equatable {
         case changes
         case history(DeveloperHistoryRef)
@@ -761,6 +994,7 @@ struct DeveloperView: View {
         let projectSlug: String
         let publishesSparkleFeed: Bool
         let agentRequest: DeveloperReleaseRequest?
+        let sourceSubject: String?
     }
 
     private struct PushReview {
@@ -803,6 +1037,7 @@ struct DeveloperView: View {
 
     @ObservedObject var handoff: ArchiveHandoffDelegate
     @ObservedObject var session: DeveloperSession
+    @ObservedObject var githubAccounts: DeveloperGitHubAccounts
     @AppStorage("DeveloperServerURL") private var legacyAddress = ""
     @AppStorage(SavedDeveloperProject.defaultsKey) private var projectsData = Data()
     @AppStorage("DeveloperSavedServers") private var serversData = Data()
@@ -815,6 +1050,7 @@ struct DeveloperView: View {
     @AppStorage(DeveloperGitHubCredentials.revisionKey) private var githubCredentialRevision = ""
     @State private var pane: WorkspacePane = .changes
     @State private var showProjectSwitcher = false
+    @State private var lastTargetByWorkspace: [ProjectGroup: String] = [:]
     @State private var showToolbarBranches = false
     @State private var compactToolbar = false
     @State private var showForgetProject = false
@@ -850,8 +1086,9 @@ struct DeveloperView: View {
     @State private var xcodeHandoffResult: (request: XcodeHandoffRequest, schemes: [DeveloperXcodeHandoff.Scheme])?
     @State private var enablingXcodeHandoff = false
     @State private var githubDetails: DeveloperGitHubDetails?
+    @State private var pullRequestRefresh = UUID()
     @State private var archive: URL?
-    @State private var archiveProjectID: UUID?
+    @State private var archiveTarget: ArchiveTarget?
     @State private var archiveCommit: String?
     @State private var archiveCheckout: URL?
     @State private var uploadProgress: Double?
@@ -867,7 +1104,8 @@ struct DeveloperView: View {
     @State private var showBuildChoices = false
     @State private var pendingRelease: ReleaseDraft?
     @State private var releasePreview: DeveloperReleasePreview?
-    @State private var buildPreview: DeveloperReleasePreview?
+    @State private var resolvingReleaseSource = false
+    @State private var releaseSourceError: String?
     @State private var recentReleases: [DeveloperReleaseBuild]?
     @State private var approvingRelease = false
     @State private var releaseApprovalError: String?
@@ -882,8 +1120,12 @@ struct DeveloperView: View {
     private var jobBusy: Bool { session.jobActivity != nil }
     private var activeJob: DeveloperJob? { jobs.first(where: { $0.id == selectedJob }) }
     private var projectArchive: URL? {
-        guard archiveProjectID == nil || archiveProjectID == savedProject?.id else { return nil }
+        guard archiveTarget == nil || archiveTarget == activeArchiveTarget else { return nil }
         return archive
+    }
+    private var activeArchiveTarget: ArchiveTarget? {
+        guard let project, let server = api?.server.absoluteString else { return nil }
+        return ArchiveTarget(server: server, projectID: project.id)
     }
     private var archiveIsOutOfDate: Bool {
         guard let archiveCommit, let archiveCheckout, let checkout,
@@ -1088,22 +1330,39 @@ struct DeveloperView: View {
                 }
                 .sharedBackgroundVisibility(.hidden)
                 ToolbarItem(placement: .primaryAction) {
-                    repositoryControls(project)
-                        .buttonStyle(DeveloperToolbarButtonStyle())
+                    repositoryControls(project).buttonStyle(DeveloperToolbarButtonStyle())
                 }
                 .sharedBackgroundVisibility(.hidden)
             }
+        }
+        .background {
+            DeveloperTitlebarAccessory(content: DeveloperGitHubAccountButton(accounts: githubAccounts, session: session)
+                .padding(.horizontal, 8))
+                .frame(width: 0, height: 0)
         }
         .focusedSceneValue(\.developerProduct, productCommands)
         .task(id: iconRequest) { await resolveProjectIcon() }
         .task(id: xcodeHandoffRequest) { await checkXcodeHandoff() }
         #if !(DEBUG && SHIPHOOK_MEDIA)
         .task(id: originCheckRequest) { await monitorOrigin() }
+        .task(id: checkout?.path) { await observeCheckoutHead() }
+        .task {
+            async let system: Void = githubAccounts.refreshSystemProfile()
+            await githubAccounts.migrateLegacyToken()
+            await system
+        }
         #endif
         .onChange(of: project?.iconDataURL) { _, icon in
             if let icon, currentSourceIcon == nil { rememberIcon(icon) }
         }
-        .onChange(of: project?.xcodeProject) { _, _ in rememberProjectGroups() }
+        .onChange(of: project?.id, initial: true) { _, _ in
+            releaseSourceError = nil
+            rememberActiveTarget()
+        }
+        .onChange(of: project?.xcodeProject) { _, _ in
+            rememberProjectGroups()
+            rememberActiveTarget()
+        }
         .onChange(of: project?.xcodeSiblings) { _, _ in rememberProjectGroups() }
         .onChange(of: project?.releaseBranch) { _, _ in rememberProjectGroups() }
         .onChange(of: githubCredentialRevision) { _, _ in checkoutRevision = UUID(); gitResult = nil }
@@ -1138,7 +1397,7 @@ struct DeveloperView: View {
         .sheet(item: $pendingRelease) { draft in
             DeveloperReleaseReviewView(title: draft.request.action.title, repository: draft.projectSlug, request: draft.request,
                                        publishesSparkle: draft.publishesSparkleFeed, fromAgent: draft.agentRequest != nil,
-                                       preview: releasePreview, approving: approvingRelease, error: releaseApprovalError,
+                                       sourceSubject: draft.sourceSubject, preview: releasePreview, approving: approvingRelease, error: releaseApprovalError,
                                        close: { pendingRelease = nil }, decline: { declineRelease(draft) }, approve: { approveRelease(draft) })
                 .task(id: draft.id) {
                     let preview = await inspectRelease(draft.request)
@@ -1221,11 +1480,10 @@ struct DeveloperView: View {
             archiveCommit = value.commit
             let source = URL(fileURLWithPath: value.checkout, isDirectory: true).standardizedFileURL
             archiveCheckout = source
-            let candidates = savedProjects.filter { $0.checkoutPath == source.path }
-            let owner = candidates.first { $0.id == savedProject?.id } ?? (candidates.count == 1 ? candidates.first : savedProject)
-            archiveProjectID = owner?.id
-            if let owner, owner.id != savedProject?.id {
-                alert = "The archive is ready in \(owner.name). Switch to that project to send it."
+            let target = targetForArchive(file, from: source)
+            archiveTarget = target.map { ArchiveTarget(server: $0.server, projectID: $0.projectID) } ?? activeArchiveTarget
+            if let target, archiveTarget != activeArchiveTarget {
+                alert = "The archive is ready for \(target.name). Switch to that target to send it."
             } else {
                 pane = .xcode
                 if checkout?.path.standardizedFileURL == source {
@@ -1261,7 +1519,7 @@ struct DeveloperView: View {
                 repository: "tidal-notes", releaseBranch: "main", testBranches: ["main", "develop"],
                 canPublish: true, canImportArchive: true, releaseTagPrefix: "v", publishesSparkleFeed: true,
                 supportsPreviewBuilds: true, canRunWorkingCopy: true, xcodeScheme: "Tidal Notes",
-                xcodeProductName: "Tidal Notes")
+                xcodeProductName: "Tidal Notes", supportsServerCheck: true)
             checkout = fixture
             let release = DeveloperJob(id: UUID(), request: .init(repositoryID: project.id, branch: "main", commit: previous, action: .stable),
                 createdAt: Date().addingTimeInterval(-86_400), state: .completed, detail: "Published to Stable", version: "2.4.0")
@@ -1275,6 +1533,18 @@ struct DeveloperView: View {
             try await MediaCapture.settle()
             try MediaCapture.screenshot("developer-history")
 
+            if MediaCapture.recordsFilm {
+                pane = .changes
+                try await MediaCapture.settle()
+                try await MediaCapture.record("developer-edit") {
+                    try await Task.sleep(for: .seconds(1.9))
+                    pane = .history(.head)
+                    try await Task.sleep(for: .seconds(2))
+                    pane = .changes
+                    try await Task.sleep(for: .seconds(2))
+                }
+            }
+
             pane = .xcode
             await checkXcodeHandoff()
             guard xcodeHandoffSchemes?.contains(where: { !$0.isConfigured }) == true else {
@@ -1282,25 +1552,86 @@ struct DeveloperView: View {
             }
             try await MediaCapture.settle()
             try MediaCapture.screenshot("developer-xcode")
+            if MediaCapture.recordsFilm {
+                pane = .changes
+                try await MediaCapture.settle()
+                try await MediaCapture.record("developer-archive") {
+                    try await Task.sleep(for: .seconds(1.15))
+                    pane = .xcode
+                    try await Task.sleep(for: .seconds(4.4))
+                }
+            }
 
             var run = DeveloperJob(id: UUID(), request: .init(repositoryID: project.id, branch: "main", commit: base, action: .workingCopy),
                 createdAt: Date(), state: .running, detail: "Archiving Tidal Notes with Xcode", version: nil, stage: .archiving)
-            selectedJob = run.id
-            pane = .activity
-            log = "[git] Checked out main at \(base.prefix(7))\n[git] Applied the current working copy in an isolated checkout\n[archive] Archiving Tidal Notes with Xcode"
-            session.loadMediaFixture(project: project, jobs: [run, release], runningJob: run)
-            try await MediaCapture.settle()
-            try MediaCapture.screenshot("developer-running")
-
-            run.state = .completed
-            run.detail = "Signed and notarized ZIP ready"
-            run.version = "2.4.1"
-            run.hasDownload = true
-            run.stage = nil
-            log += "\n[sign] Signed with Developer ID\n[notary] Accepted · stapled ticket\n[export] Private ZIP ready to download and launch"
-            session.loadMediaFixture(project: project, jobs: [run, release])
+            @MainActor func beginDemoRun() {
+                selectedJob = run.id
+                pane = .activity
+                log = "[git] Checked out main at \(base.prefix(7))\n[git] Applied the current working copy in an isolated checkout\n[archive] Archiving Tidal Notes with Xcode"
+                session.loadMediaFixture(project: project, jobs: [run, release], runningJob: run)
+            }
+            @MainActor func finishDemoRun() {
+                run.state = .completed
+                run.detail = "Signed and notarized ZIP ready"
+                run.version = "2.4.1"
+                run.hasDownload = true
+                run.stage = nil
+                log = """
+                [git] Checked out main at \(base.prefix(7))
+                [git] Applied the current working copy in an isolated checkout
+                [archive] Archived Tidal Notes with Xcode
+                [sign] Signed with Developer ID
+                [notary] Accepted · stapled ticket
+                [export] Private ZIP ready to download and launch
+                """
+                session.loadMediaFixture(project: project, jobs: [run, release])
+            }
+            if MediaCapture.recordsFilm {
+                pane = .changes
+                try await MediaCapture.settle()
+                try await MediaCapture.record("developer-run") {
+                    try await Task.sleep(for: .seconds(1.4))
+                    beginDemoRun()
+                    try await Task.sleep(for: .seconds(2.1))
+                    run.stage = .notarizing
+                    run.detail = "Waiting for Apple notarization"
+                    log += "\n[sign] Signed with Developer ID\n[notary] Submitted to Apple"
+                    session.loadMediaFixture(project: project, jobs: [run, release], runningJob: run)
+                    try await Task.sleep(for: .seconds(2.1))
+                    finishDemoRun()
+                    try await Task.sleep(for: .seconds(4.7))
+                }
+            } else {
+                beginDemoRun()
+                finishDemoRun()
+            }
             try await MediaCapture.settle()
             try MediaCapture.screenshot("developer-result")
+
+            var failed = DeveloperJob(id: UUID(), request: .init(repositoryID: project.id, branch: "main", commit: base, action: .test),
+                createdAt: Date(), state: .failed, detail: "Xcode archive failed", version: nil)
+            failed.stage = .archiving
+            selectedJob = failed.id
+            log = "[git] Checked out main at \(base.prefix(7))\n[archive] Archiving Tidal Notes with Xcode\n[xcodebuild] error: Could not resolve package dependencies\n[archive] xcodebuild exited with status 65"
+            session.loadMediaFixture(project: project, jobs: [failed, run, release])
+            try await MediaCapture.settle()
+            try MediaCapture.screenshot("developer-failed")
+
+            checkout = try await Task.detached {
+                try DeveloperGit.switchBranch("main", trackingRemote: false, at: fixture)
+                return try DeveloperGit.inspect(folder)
+            }.value
+            selectedCommit = base
+            pane = .build
+            try await MediaCapture.settle()
+            try MediaCapture.screenshot("developer-build")
+            prepareRelease(.beta)
+            try await MediaCapture.settle()
+            for _ in 0..<120 where releasePreview == nil {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard releasePreview != nil else { throw DeveloperJobError("The demo release preview did not finish loading.") }
+            try MediaCapture.screenshot("developer-release")
         }
     }
     #endif
@@ -1642,8 +1973,8 @@ struct DeveloperView: View {
         if canCheckServer(project) { actions[.check] = checkServer }
         if let request = makeRequest(.preview) { actions[.preview] = { enqueue(request) } }
         if let request = makeRequest(.test) { actions[.test] = { enqueue(request) } }
-        if canSubmit(.beta) { actions[.beta] = { prepareRelease(.beta) } }
-        if canSubmit(.stable) { actions[.stable] = { prepareRelease(.stable) } }
+        if releaseBlocker(project) == nil { actions[.beta] = { prepareRelease(.beta) } }
+        if releaseBlocker(project) == nil { actions[.stable] = { prepareRelease(.stable) } }
         actions[.refresh] = { Task { await session.refreshServerStatus(); try? await session.refreshProject() } }
         return actions
     }
@@ -1813,10 +2144,16 @@ struct DeveloperView: View {
     }
 
     private func workspaceSidebar(_ project: DeveloperProject) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            projectSwitcher(project)
+        let targets = currentWorkspaceTargets
+        return VStack(alignment: .leading, spacing: 0) {
+            projectSwitcher(project, workspaceName: targets.count > 1 ? project.xcodeProject?.name : nil)
                 .padding(.horizontal, 12)
-                .padding(.bottom, 10)
+                .padding(.bottom, targets.count > 1 ? 5 : 10)
+            if targets.count > 1 {
+                workspaceTargetPicker(project, targets: targets)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+            }
             serverBadge
                 .padding(.horizontal, 17)
                 .padding(.bottom, 10)
@@ -1911,25 +2248,49 @@ struct DeveloperView: View {
         .help("Open the project’s status on the build Mac")
     }
 
+    @ViewBuilder
     private func serverStatusView(_ project: DeveloperProject) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Build Server", systemImage: "server.rack").font(.title3.bold())
-                Spacer()
-                Button("Check Server", systemImage: "magnifyingglass", action: checkServer)
-                    .disabled(!canCheckServer(project))
-                    .help(serverCheckExplanation)
-                Button("Refresh", systemImage: "arrow.clockwise") {
-                    Task { await session.refreshServerStatus(); try? await session.refreshProject() }
-                }
+        workspaceSection("Server Activity", icon: "waveform.path") {
+            if let error = session.serverStatusError ?? session.projectRefreshError {
+                Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.orange).textSelection(.enabled)
             }
-            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 9) {
+            if let status = session.serverStatus {
+                HStack(spacing: 7) {
+                    Label(status.mode.title, systemImage: "dot.radiowaves.left.and.right")
+                    if let activity = status.activityTitle {
+                        Text("·").foregroundStyle(.secondary)
+                        Text(activity).fontWeight(.medium)
+                    }
+                }
+                if let summary = status.summary { Text(summary).foregroundStyle(.secondary).textSelection(.enabled) }
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+                    if let lastCheck = status.lastCheck {
+                        serverStatusRow("Last check") { Text(lastCheck, format: .dateTime.month().day().hour().minute()) }
+                    }
+                    if let lastBuild = status.lastBuild {
+                        serverStatusRow("Last release") { Text(lastBuild, format: .dateTime.month().day().hour().minute()) }
+                    }
+                    if let sha = status.lastBuiltCommit {
+                        serverStatusRow("Built commit") { Text(String(sha.prefix(7))).monospaced() }
+                    }
+                }
+            } else {
+                Text("Update ShipHook on the build Mac to see monitoring and build status.").foregroundStyle(.secondary)
+            }
+        }
+
+        workspaceSection("Connection", icon: "server.rack") {
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
                 if let url = api?.server {
                     serverStatusRow("Server") { Link(url.absoluteString, destination: url).lineLimit(1) }
                 }
-                serverStatusRow("Signed in as") { Text(project.signedInAs ?? "Available after a server update") }
-                serverStatusRow("Connection access") { connectionPermissions(project) }
-                serverStatusRow("Integration") { Text("Managed by ShipHook") }
+                if let account = project.signedInAs {
+                    serverStatusRow("Signed in as") { Text(account) }
+                }
+                serverStatusRow("Release branch") { Text("origin/" + project.releaseBranch).monospaced() }
+                if let scheme = project.xcodeScheme, !scheme.isEmpty {
+                    serverStatusRow("Xcode scheme") { Text(scheme) }
+                }
                 serverStatusRow("Local checkout") {
                     if let checkout, matchesProject {
                         Text(checkout.path.lastPathComponent).lineLimit(1).help(checkout.path.path)
@@ -1937,40 +2298,13 @@ struct DeveloperView: View {
                         Button("Link Checkout…", action: chooseCheckout).disabled(gitBusy || connectionBusy)
                     }
                 }
-                serverStatusRow("Release branch") { Text(project.releaseBranch) }
-                if let scheme = project.xcodeScheme, !scheme.isEmpty {
-                    serverStatusRow("Xcode scheme") { Text(scheme) }
-                }
-                if let status = session.serverStatus {
-                    serverStatusRow("Release mode") { Text(status.mode.title) }
-                    serverStatusRow("Server activity") { Text(status.activityTitle ?? "Idle") }
-                    if let lastCheck = status.lastCheck {
-                        serverStatusRow("Last check") { Text(lastCheck, format: .dateTime.month().day().hour().minute()) }
-                    }
-                    if let lastBuild = status.lastBuild {
-                        serverStatusRow("Last successful build") { Text(lastBuild, format: .dateTime.month().day().hour().minute()) }
-                    }
-                    if let sha = status.lastBuiltCommit {
-                        serverStatusRow("Last built commit") { Text(String(sha.prefix(7))).monospaced() }
-                    }
-                }
             }
-            if let error = session.serverStatusError ?? session.projectRefreshError {
-                Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.orange)
-            }
-            if let summary = session.serverStatus?.summary {
-                Text(summary).font(.subheadline).foregroundStyle(.secondary)
-            } else if session.serverStatus == nil {
-                Text("Update ShipHook on the build Mac to see monitoring and build status.")
-                    .font(.subheadline).foregroundStyle(.secondary)
-            }
-            if let savedProject {
-                Divider()
-                agentAccessControls(savedProject)
-            }
+            connectionPermissions(project)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSection()
+
+        if let savedProject {
+            workspaceSection("Agent Access", icon: "terminal") { agentAccessControls(savedProject) }
+        }
     }
 
     private func connectionPermissions(_ project: DeveloperProject) -> some View {
@@ -1991,7 +2325,8 @@ struct DeveloperView: View {
     }
 
     private func agentAccessControls(_ saved: SavedDeveloperProject) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let enabled = saved.agentAccess == true
+        return VStack(alignment: .leading, spacing: 10) {
             Toggle("Allow local agent access", isOn: Binding(
                 get: { savedProject?.id == saved.id && savedProject?.agentAccess == true },
                 set: { enabled in
@@ -2003,19 +2338,49 @@ struct DeveloperView: View {
             ))
             Text("Allows tools running as you to read project and build status, request checks and private builds, and download build ZIPs.")
                 .font(.caption).foregroundStyle(.secondary)
-            if saved.agentAccess == true {
-                Toggle("Allow agent Git changes, pulls and pushes", isOn: agentPermission(\.gitWrites, for: saved))
-                Toggle("Allow agents to send working copies and Xcode archives", isOn: agentPermission(\.localBuilds, for: saved))
-                Toggle("Allow agents to prepare release requests", isOn: agentPermission(\.publishing, for: saved))
-                    .help("Publishing requires approval in ShipHook Developer.")
-                if let executable = Bundle.main.executableURL {
-                    Button("Copy Agent Status Command", systemImage: "doc.on.doc") {
-                        let quotedPath = "'" + executable.path.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
-                        copyText("\(quotedPath) --cli status \(saved.id.uuidString)")
-                    }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Optional Permissions").font(.subheadline.weight(.semibold))
+                Toggle("Git changes, pulls, and pushes", isOn: agentPermission(\.gitWrites, for: saved))
+                Toggle("Working-copy builds and archive uploads", isOn: agentPermission(\.localBuilds, for: saved))
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle("Prepare release requests", isOn: agentPermission(\.publishing, for: saved))
+                    Text("Review and approve each release in ShipHook Developer.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            .disabled(!enabled)
+            if !enabled {
+                Text("Enable local agent access to grant any of these three permissions.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            DisclosureGroup("Agent Commands") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Use status and check for the server, release-source and publish for releases, and jobs, watch, and log for build progress.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let command = agentCommand("--cli --help") {
+                        Text(command).font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                    Button("Copy CLI Help Command", systemImage: "doc.on.doc") { copyAgentCommand("--cli --help") }
+                    Button("Copy Agent Status Command", systemImage: "doc.on.doc") {
+                        copyAgentCommand("--cli status \(saved.id.uuidString)")
+                    }
+                    .disabled(!enabled)
+                    Button("Copy MCP Launch Command", systemImage: "doc.on.doc") { copyAgentCommand("--mcp") }
+                }
+                .padding(.top, 6)
+            }
         }
+    }
+
+    private func copyAgentCommand(_ arguments: String) {
+        if let command = agentCommand(arguments) { copyText(command) }
+    }
+
+    private func agentCommand(_ arguments: String) -> String? {
+        guard let executable = Bundle.main.executableURL else { return nil }
+        let path = "'" + executable.path.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+        return "\(path) \(arguments)"
     }
 
     private func updateAgentSettings(_ id: UUID, update: (inout SavedDeveloperProject) -> Void) {
@@ -2130,7 +2495,7 @@ struct DeveloperView: View {
             }
     }
 
-    private func projectSwitcher(_ project: DeveloperProject) -> some View {
+    private func projectSwitcher(_ project: DeveloperProject, workspaceName: String?) -> some View {
         Button {
             projectSearch = ""
             showProjectSwitcher.toggle()
@@ -2138,7 +2503,7 @@ struct DeveloperView: View {
             HStack(spacing: 10) {
                 projectGlyph(name: project.name, iconDataURL: currentSourceIcon ?? savedProject?.iconDataURL ?? project.iconDataURL, size: 32)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(project.name).font(.headline).lineLimit(1)
+                    Text(workspaceName ?? project.name).font(.headline).lineLimit(1)
                     Text(project.slug).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 4)
@@ -2153,10 +2518,60 @@ struct DeveloperView: View {
         .buttonStyle(.plain)
         .help("Switch Projects (⇧⌘O)")
         .accessibilityLabel("Switch Projects")
-        .accessibilityValue(project.name)
+        .accessibilityValue(workspaceName ?? project.name)
         .keyboardShortcut("o", modifiers: [.command, .shift])
         .popover(isPresented: $showProjectSwitcher, arrowEdge: .bottom) {
             projectPicker
+        }
+    }
+
+    private var currentWorkspaceGroup: ProjectGroup? {
+        guard let server = api?.server.absoluteString, let group = project?.xcodeProject else { return nil }
+        return ProjectGroup(server: server, project: group)
+    }
+
+    private var currentWorkspaceTargets: [ProjectChoice] {
+        guard let group = currentWorkspaceGroup else { return [] }
+        return projectChoices.filter { $0.group == group }
+    }
+
+    private func targetForArchive(_ archive: URL, from source: URL) -> ProjectChoice? {
+        let isCurrentCheckout = checkout?.path.resolvingSymlinksInPath() == source.resolvingSymlinksInPath()
+        let group = currentWorkspaceGroup
+        let candidates = projectChoices.filter { choice in
+            if isCurrentCheckout, let group, choice.group == group { return true }
+            guard let path = choice.saved?.checkoutPath else { return false }
+            return URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath() == source.resolvingSymlinksInPath()
+        }
+        if let scheme = DeveloperXcodeHandoff.archiveScheme(in: archive) {
+            let matches = candidates.filter { choice in
+                guard let configured = choice.scheme else { return false }
+                return DeveloperXcodeHandoff.archiveMatchesScheme(scheme, configured: configured)
+            }
+            let currentServerMatches = matches.filter { $0.server == api?.server.absoluteString }
+            if currentServerMatches.count == 1 { return currentServerMatches.first }
+            if matches.count == 1 { return matches.first }
+        }
+        return candidates.first { $0.saved?.id == savedProject?.id && $0.saved != nil }
+            ?? (candidates.count == 1 ? candidates.first : nil)
+    }
+
+    private func rememberActiveTarget() {
+        if let group = currentWorkspaceGroup, let project {
+            lastTargetByWorkspace[group] = project.id
+        }
+    }
+
+    private func workspaceTargetPicker(_ project: DeveloperProject, targets: [ProjectChoice]) -> some View {
+        let current = ShipHookTargetPicker.Target(id: project.id, name: project.name, scheme: project.xcodeScheme,
+                                               branch: project.releaseBranch)
+        let options = targets.map {
+            ShipHookTargetPicker.Target(id: $0.projectID, name: $0.name, scheme: $0.scheme,
+                                      branch: $0.branch, needsConnection: $0.saved == nil)
+        }
+        return ShipHookTargetPicker(current: current, targets: options, fillsWidth: true,
+                                  isBusy: connectionBusy || gitBusy || jobBusy) { id in
+            if let target = targets.first(where: { $0.projectID == id }) { openProjectChoice(target) }
         }
     }
 
@@ -2212,16 +2627,25 @@ struct DeveloperView: View {
         }
     }
 
-    private func projectChoiceRow(_ choice: ProjectChoice, inGroup: Bool) -> some View {
+    private func workspaceChoice(from matches: [ProjectChoice], in group: ProjectGroup) -> ProjectChoice? {
+        matches.first { $0.projectID == lastTargetByWorkspace[group] }
+            ?? matches.first { $0.saved != nil && $0.name == group.project.name }
+            ?? matches.first { $0.saved != nil }
+            ?? matches.first
+    }
+
+    private func projectChoiceRow(_ choice: ProjectChoice, targetCount: Int = 1) -> some View {
         let active = choice.saved?.id == savedProject?.id && choice.saved != nil
-        let context = inGroup ? [choice.scheme, choice.branch] : [choice.slug, choice.server]
+        let isWorkspace = targetCount > 1
+        let title = isWorkspace ? choice.group?.project.name ?? choice.name : choice.name
+        let context = isWorkspace ? [choice.slug, "\(targetCount) targets"] : [choice.slug, choice.server]
         return Button {
             openProjectChoice(choice)
         } label: {
             HStack(spacing: 9) {
                 projectGlyph(name: choice.name, iconDataURL: choice.saved?.iconDataURL, size: 29)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(choice.name).fontWeight(active ? .semibold : .regular).lineLimit(1)
+                    Text(title).fontWeight(active ? .semibold : .regular).lineLimit(1)
                     Text(context.compactMap { $0 }.joined(separator: " · "))
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -2252,13 +2676,15 @@ struct DeveloperView: View {
                 return query.isEmpty || fields.compactMap { $0 }.contains { $0.localizedCaseInsensitiveContains(query) }
             }
             let visibleGroups = Dictionary(grouping: projects, by: \.group)
-            TextField("Find a project or server", text: $projectSearch)
+            TextField("Find a project, target, or server", text: $projectSearch)
                 .textFieldStyle(.roundedBorder)
                 .focused($projectSearchFocused)
                 .onSubmit {
-                    guard !query.isEmpty, let target = projects.first,
-                          target.saved == nil || target.saved?.id != savedProject?.id else { return }
-                    openProjectChoice(target)
+                    guard !query.isEmpty, let first = projects.first else { return }
+                    let target = first.group.flatMap { group in
+                        workspaceChoice(from: visibleGroups[group, default: []], in: group)
+                    } ?? first
+                    if target.saved?.id != savedProject?.id || target.saved == nil { openProjectChoice(target) }
                 }
             if projects.isEmpty {
                 Text(query.isEmpty ? "No saved projects" : "No matching projects")
@@ -2268,20 +2694,14 @@ struct DeveloperView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 3) {
                         ForEach(projects) { choice in
-                            if let group = choice.group, let members = visibleGroups[group], groups[group, default: []].count > 1 {
-                                if members.first?.id == choice.id {
-                                    Section {
-                                        ForEach(members) { projectChoiceRow($0, inGroup: true) }
-                                    } header: {
-                                        Label(group.project.name, systemImage: "folder")
-                                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                                            .padding(.horizontal, 7).padding(.top, 5)
-                                            .help("\(group.project.repository) · \(group.project.path) · \(group.server)")
-                                            .accessibilityAddTraits(.isHeader)
-                                    }
+                            if let group = choice.group, let matches = visibleGroups[group],
+                               let all = groups[group], all.count > 1 {
+                                if matches.first?.id == choice.id, let selected = workspaceChoice(from: matches, in: group) {
+                                    projectChoiceRow(selected, targetCount: all.count)
+                                        .help("\(group.project.path) · \(group.server)")
                                 }
                             } else {
-                                projectChoiceRow(choice, inGroup: false)
+                                projectChoiceRow(choice)
                             }
                         }
                     }
@@ -2550,21 +2970,34 @@ struct DeveloperView: View {
             }
             else { workspaceScroll { openCheckoutCard } }
         case .github:
-            if let checkout {
-                workspaceScroll { githubView(checkout, project: project) }
-                    .task(id: checkoutRevision) { await loadGitHubDetails(checkout) }
-            }
-            else { workspaceScroll { openCheckoutCard } }
+            pullRequestWorkspace(project)
         case .build:
-            workspaceScroll { buildPane(project) }
-                .task(id: savedProject?.id) { await loadRecentReleases() }
-                .task(id: releasePreviewRequest) { await loadBuildPreview() }
+            workspacePage("Build & Release") {
+                EmptyView()
+            } content: {
+                buildPane(project)
+            }
+            .task(id: savedProject?.id) { await loadRecentReleases() }
         case .xcode:
-            workspaceScroll { archivePane(project) }
+            workspacePage("Xcode Archives") {
+                Button("Choose Archive…", systemImage: "archivebox", action: chooseArchive)
+                    .disabled(!project.canImportArchive || jobBusy)
+            } content: {
+                archivePane(project)
+            }
         case .activity:
             activityWorkspace
         case .serverStatus:
-            workspaceScroll { serverStatusView(project) }
+            workspacePage("Server Status") {
+                Button("Check Server", systemImage: "magnifyingglass", action: checkServer)
+                    .disabled(!canCheckServer(project))
+                    .help(serverCheckExplanation)
+                Button("Refresh", systemImage: "arrow.clockwise") {
+                    Task { await session.refreshServerStatus(); try? await session.refreshProject() }
+                }
+            } content: {
+                serverStatusView(project)
+            }
         }
     }
 
@@ -2576,18 +3009,59 @@ struct DeveloperView: View {
         }
     }
 
+    private func workspacePage<Actions: View, Content: View>(
+        _ title: String, @ViewBuilder actions: () -> Actions, @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(spacing: 0) {
+            workspaceHeader(title, actions: actions)
+            workspaceContentScroll(content: content)
+        }
+    }
+
+    private func workspaceHeader<Actions: View>(_ title: String, @ViewBuilder actions: () -> Actions) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                actions()
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 10)
+            Divider()
+        }
+    }
+
+    private func workspaceContentScroll<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0, content: content)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.callout)
+        .controlSize(.small)
+    }
+
+    private func workspaceSection<Content: View>(_ title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Label(title, systemImage: icon).font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 15)
+        .padding(.vertical, 12)
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
     private var activityWorkspace: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Developer Build Jobs").font(.title3.bold())
-                Spacer()
+            workspaceHeader("Build Activity") {
+                Text("\(jobs.count) jobs").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Button("Refresh", systemImage: "arrow.clockwise") {
                     Task { await session.refreshJobs(); await refreshLog() }
                 }
                 .disabled(api == nil)
             }
-            .padding(14)
-            Divider()
             if let refreshError = session.refreshError {
                 Label(refreshError, systemImage: "exclamationmark.circle")
                     .foregroundStyle(.orange)
@@ -2600,7 +3074,7 @@ struct DeveloperView: View {
             } else {
                 HSplitView {
                     ScrollView {
-                        LazyVStack(spacing: 6) {
+                        LazyVStack(spacing: 0) {
                             ForEach(jobs) { job in
                                 Button {
                                     if selectedJob != job.id { log = "" }
@@ -2608,12 +3082,12 @@ struct DeveloperView: View {
                                 } label: { activityRow(job) }
                                 .buttonStyle(.plain)
                                 .accessibilityAddTraits(selectedJob == job.id ? .isSelected : [])
+                                Divider()
                             }
                         }
-                        .padding(8)
                     }
                     .frame(minWidth: 165, idealWidth: 200, maxWidth: 275)
-                    workspaceScroll {
+                    workspaceContentScroll {
                         if let job = activeJob { jobView(job) }
                         else { ContentUnavailableView("Select a Build", systemImage: "terminal") }
                     }
@@ -2624,24 +3098,29 @@ struct DeveloperView: View {
     }
 
     private func activityRow(_ job: DeveloperJob) -> some View {
-        let selected = pane == .activity && selectedJob == job.id
-        return HStack(alignment: .top, spacing: 9) {
+        let selected = selectedJob == job.id
+        return HStack(spacing: 8) {
             Image(systemName: job.state.symbol)
                 .foregroundStyle(job.state.tint)
-                .frame(width: 17)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(job.request.action.title).font(.subheadline.bold())
+                .frame(width: 15)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(job.request.action.title).font(.callout.weight(selected ? .semibold : .medium))
                 Text(job.request.archiveName ?? "\(job.request.branch) · \(job.request.commit.prefix(7))")
-                    .lineLimit(1)
-                Text(job.state.rawValue.capitalized)
+                    .foregroundStyle(.secondary)
             }
-            .font(.caption)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .lineLimit(1)
+            Spacer(minLength: 2)
+            Text(job.state.rawValue.capitalized)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
-        .padding(11)
-        .background(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04),
-                    in: .rect(cornerRadius: 12))
-        .contentShape(.rect(cornerRadius: 12))
+        .font(.caption)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(selected ? Color.accentColor.opacity(0.14) : .clear)
+        .contentShape(Rectangle())
     }
 
     private var openCheckoutCard: some View {
@@ -2659,9 +3138,23 @@ struct DeveloperView: View {
 
     @ViewBuilder
     private func buildPane(_ project: DeveloperProject) -> some View {
-        if !session.releaseRequests.isEmpty { releaseRequestsCard(project) }
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Check and Run", systemImage: "play.circle").font(.headline)
+        if !session.releaseRequests.isEmpty { releaseRequestsSection(project) }
+        if let notice = project.setupNotice {
+            workspaceSection("Build Configuration", icon: "exclamationmark.circle") {
+                HStack {
+                    Text(notice).foregroundStyle(.orange).textSelection(.enabled)
+                    Spacer(minLength: 6)
+                    Button("Refresh Build Settings") {
+                        Task {
+                            do { try await session.refreshProject() }
+                            catch { alert = error.localizedDescription }
+                        }
+                    }
+                }
+            }
+        }
+        releaseActions(project)
+        workspaceSection("Check and Run", icon: "play.circle") {
             buildOption("Check Server", icon: "magnifyingglass", explanation: serverCheckExplanation,
                         enabled: canCheckServer(project), perform: checkServer)
             buildOption(project.canRunWorkingCopy == false ? "Enable Run Working Copy…" : DeveloperJobAction.workingCopy.title,
@@ -2672,52 +3165,33 @@ struct DeveloperView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSection()
-        if let notice = project.setupNotice {
-            VStack(alignment: .leading, spacing: 10) {
-                Label(notice, systemImage: "exclamationmark.circle")
-                    .foregroundStyle(.orange)
-                Button("Refresh Build Settings") {
-                    Task {
-                        do { try await session.refreshProject() }
-                        catch { alert = error.localizedDescription }
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .glassSection()
-        }
         if let checkout, matchesProject {
             buildActions(checkout, project: project)
         } else {
-            if let checkout {
-                Label("The open checkout is \(checkout.slug). This project builds from \(project.slug).",
-                      systemImage: "exclamationmark.circle")
-                    .foregroundStyle(.secondary)
+            workspaceSection("Preview and Test Builds", icon: "hammer") {
+                Text(checkout.map { "The open checkout is \($0.slug). Choose a checkout of \(project.slug)." }
+                    ?? "Link a local checkout to select a commit for testing.").foregroundStyle(.secondary)
+                Button("Open Checkout…", systemImage: "folder", action: chooseCheckout).disabled(gitBusy)
             }
-            openCheckoutCard
         }
-        if let recentReleases, !recentReleases.isEmpty { serverReleasesCard(recentReleases) }
+        if let recentReleases, !recentReleases.isEmpty { serverReleasesSection(recentReleases) }
         if let recent = jobs.first {
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Latest Build", systemImage: recent.state.symbol)
-                    .font(.headline)
-                Text(recent.detail).foregroundStyle(.secondary)
-                Button("View Build") {
-                    if selectedJob != recent.id { log = "" }
-                    selectedJob = recent.id
-                    pane = .activity
+            workspaceSection("Latest Build", icon: recent.state.symbol) {
+                HStack {
+                    Text(recent.detail).foregroundStyle(.secondary).lineLimit(2)
+                    Spacer(minLength: 6)
+                    Button("View Build") {
+                        if selectedJob != recent.id { log = "" }
+                        selectedJob = recent.id
+                        pane = .activity
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .glassSection()
         }
     }
 
-    private func releaseRequestsCard(_ project: DeveloperProject) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Release Requests", systemImage: "person.badge.clock").font(.headline)
+    private func releaseRequestsSection(_ project: DeveloperProject) -> some View {
+        workspaceSection("Release Requests", icon: "person.badge.clock") {
             ForEach(session.releaseRequests) { release in
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
@@ -2731,27 +3205,21 @@ struct DeveloperView: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSection()
     }
 
-    private func serverReleasesCard(_ releases: [DeveloperReleaseBuild]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Recent Server Releases", systemImage: "shippingbox").font(.headline)
+    private func serverReleasesSection(_ releases: [DeveloperReleaseBuild]) -> some View {
+        workspaceSection("Recent Releases", icon: "shippingbox") {
             ForEach(releases.prefix(5)) { release in
                 LabeledContent("\(release.version) · \((release.channel ?? "stable").capitalized)") {
                     Text(release.builtAt, format: .dateTime.month().day().hour().minute()).foregroundStyle(.secondary)
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSection()
     }
 
     @ViewBuilder
     private func buildActions(_ checkout: DeveloperCheckout, project: DeveloperProject) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label("Build from Source", systemImage: "hammer").font(.headline)
+        workspaceSection("Preview and Test Builds", icon: "hammer") {
             LabeledContent("Branch", value: checkout.branch.isEmpty ? "Detached HEAD" : checkout.branch)
             Picker("Commit", selection: $selectedCommit) {
                 if selectedCommit.isEmpty { Text("Choose a commit").tag("") }
@@ -2782,48 +3250,50 @@ struct DeveloperView: View {
                 if let request = makeRequest(.test) { enqueue(request) }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSection()
 
-        if project.canPublish {
-            VStack(alignment: .leading, spacing: 12) {
-                Label(project.publishesSparkleFeed == false ? "Publish to GitHub" : "Publish to GitHub and Sparkle", systemImage: "shippingbox").font(.headline)
-                if let preview = buildPreview {
-                    if let version = preview.version, let build = preview.build {
-                        LabeledContent("Selected Commit", value: "\(version) (\(build))")
-                    }
-                    if let last = preview.lastRelease { LabeledContent("Last Release", value: last) }
-                    if let source = preview.notesSource { LabeledContent("Release Notes", value: source) }
-                    if !preview.commitChanges.isEmpty {
-                        DisclosureGroup("Commits Since Last Release") { console(preview.commitChanges.joined(separator: "\n"), height: 135) }
-                    }
-                }
-                if project.releaseBranch != checkout.branch || checkout.remoteHead != selectedCommit {
-                    Text("Select the current remote commit on \(project.releaseBranch) to publish.")
-                        .foregroundStyle(.secondary)
-                }
-                buildOption("Publish Beta…", icon: "shippingbox", explanation: DeveloperJobAction.beta.explanation,
-                            enabled: canSubmit(.beta)) { prepareRelease(.beta) }
-                buildOption("Publish Stable…", icon: "shippingbox.fill", explanation: DeveloperJobAction.stable.explanation,
-                            enabled: canSubmit(.stable)) { prepareRelease(.stable) }
+    }
+
+    private func releaseActions(_ project: DeveloperProject) -> some View {
+        let blocker = releaseBlocker(project)
+        return workspaceSection("Publish", icon: "shippingbox") {
+            LabeledContent("Destination", value: project.publishesSparkleFeed == false ? "GitHub" : "GitHub and Sparkle")
+            if project.supportsReleaseSource == true {
+                LabeledContent("Release Branch", value: "origin/" + project.releaseBranch)
+                Text("ShipHook reads the release commit from GitHub. You can stay on your current local branch.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .glassSection()
+            if let blocker, blocker != project.setupNotice {
+                Text(blocker).foregroundStyle(.secondary)
+            }
+            if let releaseSourceError {
+                Label(releaseSourceError, systemImage: "exclamationmark.circle")
+                    .font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+            }
+            HStack {
+                Button("Publish Beta…") { prepareRelease(.beta) }
+                Button("Publish Stable…") { prepareRelease(.stable) }
+                    .buttonStyle(.borderedProminent)
+            }
+            .disabled(blocker != nil || resolvingReleaseSource)
+            if resolvingReleaseSource {
+                ProgressView("Looking up the release commit…").controlSize(.small)
+            }
         }
     }
 
     private func buildOption(_ title: String, icon: String, explanation: String, enabled: Bool,
                              perform: @escaping () -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button(title, systemImage: icon, action: perform).disabled(!enabled)
-            Text(explanation).font(.caption).foregroundStyle(.secondary)
+        HStack(spacing: 10) {
+            Image(systemName: icon).foregroundStyle(.secondary).frame(width: 17).accessibilityHidden(true)
+            Text(explanation).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(title, action: perform).disabled(!enabled)
         }
     }
 
     @ViewBuilder
     private func archivePane(_ project: DeveloperProject) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("Xcode Archive", systemImage: "archivebox").font(.headline)
+        workspaceSection("Archive for Testing", icon: "archivebox") {
             if let archive = projectArchive {
                 Text(archive.lastPathComponent).font(.subheadline.bold()).textSelection(.enabled)
                 if let archiveCommit { Text("Source commit \(archiveCommit.prefix(7))").font(.caption).monospaced() }
@@ -2849,40 +3319,28 @@ struct DeveloperView: View {
                         .disabled(gitBusy)
                     }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([archive]) }
-                    Button("Clear") { self.archive = nil; archiveCommit = nil; archiveCheckout = nil; archiveProjectID = nil }
+                    Button("Clear") { self.archive = nil; archiveCommit = nil; archiveCheckout = nil; archiveTarget = nil }
                         .disabled(jobBusy)
                 }
                 if let uploadProgress { ProgressView("Uploading archive", value: uploadProgress) }
             } else {
                 Text("Import an existing .xcarchive for a private signed and notarized test build.")
                     .foregroundStyle(.secondary)
-                Button("Choose Archive…", systemImage: "archivebox", action: chooseArchive)
-                    .buttonStyle(GlassActionButtonStyle())
-                    .disabled(!project.canImportArchive || jobBusy)
             }
             if !project.canImportArchive {
                 Button("Request Archive Upload Access…") { requestAccess(for: project) }
                     .disabled(connectionBusy || gitBusy || jobBusy)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSection()
 
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Xcode Integration", systemImage: "hammer").font(.headline)
-                Spacer()
-                if showXcodeSetupBadge {
-                    xcodeSetupBadge
-                    Button(action: dismissXcodeSetupBadge) { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                        .help("Dismiss Setup Badge").accessibilityLabel("Dismiss Setup Badge")
-                }
-            }
+        workspaceSection("Xcode Handoff", icon: "hammer") {
             xcodeHandoffControls
+            if showXcodeSetupBadge {
+                Button("Dismiss Setup Badge", systemImage: "xmark.circle", action: dismissXcodeSetupBadge)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSection()
     }
 
     @ViewBuilder
@@ -2890,7 +3348,7 @@ struct DeveloperView: View {
         if xcodeHandoffRequest == nil {
             Text("Link the local checkout to enable Archive handoff.").foregroundStyle(.secondary)
             Button("Link Checkout…", systemImage: "folder", action: chooseCheckout)
-                .buttonStyle(GlassActionButtonStyle())
+                .buttonStyle(.borderedProminent)
                 .disabled(gitBusy || connectionBusy)
         } else if let schemes = xcodeHandoffSchemes, let enabled = schemes.first(where: \.isConfigured) {
             Label("Handoff enabled for \(enabled.name)", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
@@ -2902,7 +3360,7 @@ struct DeveloperView: View {
             Text("Open ShipHook Developer automatically when Xcode finishes archiving this app.").foregroundStyle(.secondary)
             if let scheme = schemes.first, schemes.count == 1 {
                 Button("Enable Xcode Handoff", systemImage: "hammer") { enableXcodeHandoff(scheme) }
-                    .buttonStyle(GlassActionButtonStyle())
+                    .buttonStyle(.borderedProminent)
                     .disabled(gitBusy)
                 if scheme.isShared {
                     Text("Updates the shared \(scheme.name) scheme in this checkout.").font(.caption).foregroundStyle(.secondary)
@@ -2921,36 +3379,67 @@ struct DeveloperView: View {
         }
     }
 
-    @ViewBuilder
-    private func githubView(_ checkout: DeveloperCheckout, project: DeveloperProject) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("GitHub", systemImage: "arrow.up.right.square").font(.headline)
-            if githubDetails == nil {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Checking GitHub…").foregroundStyle(.secondary)
+    private func pullRequestWorkspace(_ project: DeveloperProject) -> some View {
+        let pr = githubDetails?.pullRequest
+        return workspacePage("Pull Requests") {
+            if let checkout {
+                if let pr {
+                    Link("Open on GitHub", destination: pr.url)
+                } else if matchesProject, let url = compareURL(checkout, base: project.releaseBranch) {
+                    Link("Create on GitHub…", destination: url)
                 }
-            } else if let error = githubDetails?.error {
-                Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
-            } else if let pr = githubDetails?.pullRequest {
-                Link("#\(pr.number) \(pr.title)", destination: pr.url)
-                if let review = pr.reviewDecision, !review.isEmpty {
-                    Text(review.replacingOccurrences(of: "_", with: " ").capitalized)
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(Array((pr.statusCheckRollup ?? []).enumerated()), id: \.offset) { _, check in
-                    LabeledContent(check.id, value: check.result.replacingOccurrences(of: "_", with: " ").capitalized)
-                        .font(.caption)
-                }
-            } else {
-                Text("No open pull requests for this branch.").foregroundStyle(.secondary)
+                Button("Refresh", systemImage: "arrow.clockwise") { pullRequestRefresh = UUID() }
+                    .disabled(githubDetails == nil)
             }
-            if githubDetails?.pullRequest == nil, matchesProject, let url = compareURL(checkout, base: project.releaseBranch) {
-                Link("Compare Branch and Open Pull Request…", destination: url)
+        } content: {
+            if let checkout {
+                pullRequestDetails(checkout)
+                    .task(id: [checkoutRevision, pullRequestRefresh]) { await loadGitHubDetails(checkout) }
+            } else {
+                workspaceSection("Current Branch", icon: "arrow.triangle.branch") {
+                    Text("Open a local checkout to find the pull request for its current branch.").foregroundStyle(.secondary)
+                    Button("Open Checkout…", systemImage: "folder", action: chooseCheckout).disabled(gitBusy)
+                }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSection()
+    }
+
+    @ViewBuilder
+    private func pullRequestDetails(_ checkout: DeveloperCheckout) -> some View {
+        workspaceSection(checkout.branch.isEmpty ? "Detached HEAD" : checkout.branch, icon: "arrow.triangle.branch") {
+            if let error = githubDetails?.error {
+                Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary).textSelection(.enabled)
+            } else if let pr = githubDetails?.pullRequest {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("#\(pr.number)").monospacedDigit().foregroundStyle(.secondary)
+                    Text(pr.title).fontWeight(.medium).textSelection(.enabled)
+                    Spacer(minLength: 6)
+                    if let review = pr.reviewDecision, !review.isEmpty {
+                        Text(githubLabel(review)).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            } else if githubDetails == nil {
+                ProgressView("Checking GitHub…")
+            } else {
+                Text("No open pull request for this branch.").foregroundStyle(.secondary)
+            }
+        }
+        if let checks = githubDetails?.pullRequest?.statusCheckRollup, !checks.isEmpty {
+            workspaceSection("Checks", icon: "checkmark.circle") {
+                ForEach(Array(checks.enumerated()), id: \.offset) { index, check in
+                    if index > 0 { Divider() }
+                    HStack {
+                        Text(check.id)
+                        Spacer(minLength: 8)
+                        Text(githubLabel(check.result)).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func githubLabel(_ value: String) -> String {
+        value.replacingOccurrences(of: "_", with: " ").capitalized
     }
 
     private func loadGitHubDetails(_ checkout: DeveloperCheckout) async {
@@ -2971,43 +3460,44 @@ struct DeveloperView: View {
         return components.url
     }
 
+    @ViewBuilder
     private func jobView(_ job: DeveloperJob) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(job.request.action.title).font(.title2.bold())
-                    Label(job.state.rawValue.capitalized, systemImage: job.state.symbol)
-                        .foregroundStyle(job.state.tint)
-                    Text(job.detail).textSelection(.enabled)
-                }
-                Spacer()
+        workspaceSection(job.request.action.title, icon: "hammer") {
+            HStack {
+                Label(job.state.rawValue.capitalized, systemImage: job.state.symbol)
+                    .foregroundStyle(job.state.tint)
+                Spacer(minLength: 4)
+                if !job.state.isFinished { ProgressView().controlSize(.small) }
                 if job.hasDownload {
                     Button("Download App…", systemImage: "arrow.down.circle") { download(job) }
                         .buttonStyle(.borderedProminent)
                         .disabled(jobBusy)
                 }
-                if !job.state.isFinished { ProgressView().controlSize(.small) }
             }
-            if let version = job.version {
-                LabeledContent("Version", value: version)
-            }
+            Text(job.detail).textSelection(.enabled)
+            if let version = job.version { LabeledContent("Version", value: version) }
             if let archiveName = job.request.archiveName {
                 LabeledContent("Archive", value: archiveName)
             } else {
                 LabeledContent("Source", value: "\(job.request.branch) · \(job.request.commit.prefix(7))")
             }
             LabeledContent("Submitted") { Text(job.createdAt, format: .dateTime.month().day().hour().minute()) }
-            if !log.isEmpty {
-                Label("Build Log", systemImage: "terminal").font(.headline)
-                console(log, height: 300)
+            if let saved = savedProject, saved.agentAccess == true {
+                Button("Copy Terminal Watch Command", systemImage: "terminal") {
+                    copyAgentCommand("--cli watch \(saved.id.uuidString) \(job.id.uuidString)")
+                }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSection()
+        if !log.isEmpty {
+            workspaceSection("Build Log", icon: "terminal") {
+                console(log)
+            }
+        }
     }
 
-    private func console(_ content: String, height: CGFloat) -> some View {
-        ScrollView([.vertical, .horizontal]) {
+    private func console(_ content: String) -> some View {
+        let visibleLines = content.split(separator: "\n", maxSplits: 17, omittingEmptySubsequences: false).count
+        return ScrollView([.vertical, .horizontal]) {
             Text(content)
                 .font(.system(.caption, design: .monospaced))
                 .textSelection(.enabled)
@@ -3015,7 +3505,7 @@ struct DeveloperView: View {
                 .fixedSize(horizontal: true, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: height)
+        .frame(height: CGFloat(max(2, visibleLines)) * 14 + 16)
         .background(.quaternary.opacity(0.25), in: .rect(cornerRadius: 6))
     }
 
@@ -3132,11 +3622,17 @@ struct DeveloperView: View {
             throw DeveloperJobError("Choose the requested project in the browser and try again.")
         }
         let normalizedAddress = api.server.absoluteString
+        let switchingTarget = currentWorkspaceGroup.map {
+            $0.server == normalizedAddress && $0.project == project.xcodeProject && self.project?.id != project.id
+        } ?? false
         var projects = savedProjects
         let existing = projects.firstIndex { $0.server == normalizedAddress && $0.projectID == project.id }
         let previousPath = existing.flatMap { projects[$0].checkoutPath }
         let reusablePath = checkout?.slug.caseInsensitiveCompare(project.slug) == .orderedSame ? checkout?.path.path : nil
-        let localPath = checkoutURL?.path ?? previousPath ?? reusablePath
+        let siblingPath = project.xcodeProject.flatMap { group in
+            projects.first { $0.server == normalizedAddress && $0.xcodeProject == group && $0.checkoutPath != nil }?.checkoutPath
+        }
+        let localPath = checkoutURL?.path ?? previousPath ?? reusablePath ?? siblingPath
         let saved = SavedDeveloperProject(id: existing.map { projects[$0].id } ?? UUID(), server: normalizedAddress,
                                           projectID: project.id, name: project.name, checkoutPath: localPath, slug: project.slug,
                                           iconDataURL: existing.flatMap { projects[$0].iconDataURL } ?? project.iconDataURL,
@@ -3157,6 +3653,7 @@ struct DeveloperView: View {
         address = normalizedAddress
         session.connect(api: api, project: project, jobs: jobs, savedProjectID: saved.id)
         rememberProjectGroups()
+        rememberActiveTarget()
         selectedJob = jobs.first?.id
         log = ""
         token = ""
@@ -3164,11 +3661,14 @@ struct DeveloperView: View {
         enablingRun = false
         accessProjectID = nil
         showGuidedSetup = false
-        pane = checkoutURL == nil ? .changes : .build
+        if !switchingTarget || checkoutURL != nil { pane = checkoutURL == nil ? .changes : .build }
 
         if let localPath {
-            checkout = nil
-            await loadCheckout(URL(fileURLWithPath: localPath, isDirectory: true))
+            let url = URL(fileURLWithPath: localPath, isDirectory: true)
+            if !switchingTarget || checkout?.path.standardizedFileURL != url.standardizedFileURL {
+                checkout = nil
+                await loadCheckout(url)
+            }
         } else if checkout?.slug.caseInsensitiveCompare(project.slug) != .orderedSame {
             checkout = nil
         }
@@ -3235,7 +3735,7 @@ struct DeveloperView: View {
         if let type = UTType(filenameExtension: "xcarchive") { panel.allowedContentTypes = [type] }
         guard panel.runModal() == .OK, let url = panel.url, url.pathExtension == "xcarchive" else { return }
         archive = url
-        archiveProjectID = savedProject?.id
+        archiveTarget = activeArchiveTarget
         pane = .xcode
         pane = .xcode
         archiveCommit = nil
@@ -3720,6 +4220,19 @@ struct DeveloperView: View {
         checkoutRevision = UUID()
     }
 
+    private func observeCheckoutHead() async {
+        guard let path = checkout?.path else { return }
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: .seconds(2)) }
+            catch { return }
+            guard !gitBusy, let before = checkout, before.path == path else { continue }
+            let head = await Task.detached(priority: .utility) { try? DeveloperGit.checkoutHead(at: path) }.value
+            guard !Task.isCancelled, !gitBusy, checkout?.path == path,
+                  checkout?.branch == before.branch, checkout?.head == before.head, let head else { continue }
+            if head.branch != before.branch || head.commit != before.head { runGit(.refresh) }
+        }
+    }
+
     private func runGit(_ action: GitAction) {
         guard let checkout, !gitBusy else { return }
         originProbe?.cancel()
@@ -3813,8 +4326,7 @@ struct DeveloperView: View {
             return project.supportsPreviewBuilds == true && project.testBranches.contains(checkout.branch)
         }
         guard project.setupNotice == nil else { return false }
-        if action.isPrivateBuild { return project.testBranches.contains(checkout.branch) }
-        return project.canPublish && project.releaseBranch == checkout.branch && checkout.remoteHead == selectedCommit
+        return action.isPrivateBuild && project.testBranches.contains(checkout.branch)
     }
 
     private func makeRequest(_ action: DeveloperJobAction) -> DeveloperJobRequest? {
@@ -3822,33 +4334,57 @@ struct DeveloperView: View {
         return DeveloperJobRequest(repositoryID: project.id, branch: checkout.branch, commit: selectedCommit, action: action)
     }
 
-    private func prepareRelease(_ action: DeveloperJobAction) {
-        guard let request = makeRequest(action), let project else { return }
-        reviewRelease(request, project: project)
+    private func releaseBlocker(_ project: DeveloperProject) -> String? {
+        guard project.canPublish else { return "This connection needs publish access. Request it in Server Status." }
+        if let notice = project.setupNotice { return notice }
+        if connectionBusy || jobBusy { return "Wait for the current ShipHook request to finish." }
+        if project.supportsReleaseSource != true, legacyReleaseCommit(project) == nil {
+            return "Update ShipHook Server to publish directly from GitHub. With this server, open the linked checkout on \(project.releaseBranch) and select its current remote commit."
+        }
+        return nil
     }
 
-    private func reviewRelease(_ request: DeveloperJobRequest, project: DeveloperProject, agentRequest: DeveloperReleaseRequest? = nil) {
+    private func legacyReleaseCommit(_ project: DeveloperProject) -> String? {
+        guard matchesProject, let checkout, checkout.branch == project.releaseBranch,
+              !selectedCommit.isEmpty, checkout.remoteHead == selectedCommit else { return nil }
+        return selectedCommit
+    }
+
+    private func prepareRelease(_ action: DeveloperJobAction) {
+        guard let project, releaseBlocker(project) == nil, !resolvingReleaseSource else { return }
+        releaseSourceError = nil
+        if project.supportsReleaseSource != true {
+            guard let commit = legacyReleaseCommit(project) else { return }
+            reviewRelease(.init(repositoryID: project.id, branch: project.releaseBranch, commit: commit, action: action), project: project)
+            return
+        }
+        guard let api else { return }
+        resolvingReleaseSource = true
+        Task {
+            defer { resolvingReleaseSource = false }
+            do {
+                let source = try await api.releaseSource()
+                guard session.isCurrent(api), self.project?.id == project.id else { return }
+                let request = DeveloperJobRequest(repositoryID: project.id, branch: source.branch, commit: source.commit, action: action)
+                reviewRelease(request, project: project, sourceSubject: source.subject)
+            } catch {
+                if session.isCurrent(api) { releaseSourceError = error.localizedDescription; pane = .build }
+            }
+        }
+    }
+
+    private func reviewRelease(_ request: DeveloperJobRequest, project: DeveloperProject,
+                               agentRequest: DeveloperReleaseRequest? = nil, sourceSubject: String? = nil) {
         releasePreview = nil
         releaseApprovalError = nil
         pendingRelease = ReleaseDraft(request: request, projectSlug: project.slug,
-                                      publishesSparkleFeed: project.publishesSparkleFeed != false, agentRequest: agentRequest)
-    }
-
-    private var releasePreviewRequest: DeveloperJobRequest? {
-        guard let project, let checkout, matchesProject, project.canPublish, !selectedCommit.isEmpty else { return nil }
-        return DeveloperJobRequest(repositoryID: project.id, branch: checkout.branch, commit: selectedCommit, action: .stable)
-    }
-
-    private func loadBuildPreview() async {
-        buildPreview = nil
-        guard let request = releasePreviewRequest else { return }
-        let preview = await inspectRelease(request)
-        if !Task.isCancelled, releasePreviewRequest == request { buildPreview = preview }
+                                      publishesSparkleFeed: project.publishesSparkleFeed != false,
+                                      agentRequest: agentRequest, sourceSubject: sourceSubject)
     }
 
     private func inspectRelease(_ request: DeveloperJobRequest) async -> DeveloperReleasePreview {
         guard let project, project.id == request.repositoryID, let checkout, matchesProject else {
-            return DeveloperReleasePreview(notesSource: "Link the source checkout to preview release notes and version settings.")
+            return DeveloperReleasePreview(notesSource: "The build Mac determines the version and release notes from the approved GitHub commit.")
         }
         return await Task.detached(priority: .userInitiated) {
             DeveloperGit.releasePreview(for: request, project: project, checkout: checkout)
@@ -3874,30 +4410,36 @@ struct DeveloperView: View {
     }
 
     private func approveRelease(_ draft: ReleaseDraft) {
-        guard let api, project?.id == draft.request.repositoryID, !jobBusy, !approvingRelease else { return }
-        guard let request = draft.agentRequest else {
-            pendingRelease = nil
-            enqueue(draft.request)
-            return
-        }
+        guard let api, let project, project.id == draft.request.repositoryID, !jobBusy, !approvingRelease else { return }
         approvingRelease = true
         releaseApprovalError = nil
         session.jobActivity = "Approving release"
         Task {
             defer { approvingRelease = false; session.jobActivity = nil }
             do {
-                let current = try await api.project()
-                guard current.canPublish, current.id == draft.request.repositoryID, current.releaseBranch == draft.request.branch else {
-                    throw DeveloperJobError("The connection no longer has permission to publish this release.")
+                if project.supportsReleaseSource == true {
+                    let source = try await api.releaseSource()
+                    guard source.branch == draft.request.branch, source.commit == draft.request.commit else {
+                        throw DeveloperJobError("The release branch moved on GitHub. Close this review and open a new one.")
+                    }
                 }
-                try await request.authenticate()
-                guard session.isCurrent(api), let saved = savedProject, saved.id == request.projectID,
-                      saved.agentAccess == true, saved.agentPermissions?.publishing == true, request.isPending() else {
-                    throw DeveloperJobError("The release request or project access changed. Open a new review.")
+                if let request = draft.agentRequest {
+                    let current = try await api.project()
+                    guard current.canPublish, current.id == draft.request.repositoryID, current.releaseBranch == draft.request.branch else {
+                        throw DeveloperJobError("The connection no longer has permission to publish this release.")
+                    }
+                    try await request.authenticate()
+                    guard let saved = savedProject, saved.id == request.projectID,
+                          saved.agentAccess == true, saved.agentPermissions?.publishing == true, request.isPending() else {
+                        throw DeveloperJobError("The release request or project access changed. Open a new review.")
+                    }
                 }
+                guard session.isCurrent(api) else { throw DeveloperJobError("The active connection changed. Open a new release review.") }
                 try await submitAndShow(draft.request, api: api)
-                try? request.remove()
-                session.refreshReleaseRequests(for: request.projectID)
+                if let request = draft.agentRequest {
+                    try? request.remove()
+                    session.refreshReleaseRequests(for: request.projectID)
+                }
                 pendingRelease = nil
             } catch {
                 releaseApprovalError = error.localizedDescription
@@ -3975,6 +4517,50 @@ private extension DeveloperJob.State {
         case .failed: .red
         }
     }
+}
+
+private struct DeveloperTitlebarAccessory<Content: View>: NSViewRepresentable {
+    let content: Content
+
+    func makeNSView(context: Context) -> Anchor { Anchor(content) }
+    func updateNSView(_ anchor: Anchor, context: Context) { anchor.host.rootView = content }
+    static func dismantleNSView(_ anchor: Anchor, coordinator: ()) { anchor.attach(to: nil) }
+
+    final class Anchor: NSView {
+        let host: NSHostingView<Content>
+        private let accessory = NSTitlebarAccessoryViewController()
+        private weak var attachedWindow: NSWindow?
+
+        init(_ content: Content) {
+            host = TitlebarHostingView(rootView: content)
+            super.init(frame: .zero)
+            host.frame.size = NSSize(width: 48, height: DeveloperToolbarButtonStyle.height)
+            accessory.view = host
+            accessory.layoutAttribute = .right
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            attach(to: window)
+        }
+
+        func attach(to window: NSWindow?) {
+            guard attachedWindow !== window else { return }
+            if let previous = attachedWindow,
+               let index = previous.titlebarAccessoryViewControllers.firstIndex(where: { $0 === accessory }) {
+                previous.removeTitlebarAccessoryViewController(at: index)
+            }
+            attachedWindow = window
+            window?.addTitlebarAccessoryViewController(accessory)
+        }
+    }
+}
+
+private final class TitlebarHostingView<Content: View>: NSHostingView<Content> {
+    override var mouseDownCanMoveWindow: Bool { false }
 }
 
 private struct DeveloperToolbarClearance: ViewModifier {

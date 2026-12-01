@@ -230,6 +230,17 @@ enum DeveloperXcodeHandoff {
 
     private static func dedicatedName(_ name: String) -> String { "\(name) (ShipHook Archive)" }
 
+    static func archiveMatchesScheme(_ archiveScheme: String, configured scheme: String) -> Bool {
+        archiveScheme == scheme || archiveScheme == dedicatedName(scheme)
+    }
+
+    static func archiveScheme(in archive: URL) -> String? {
+        let plist = archive.appendingPathComponent("Info.plist")
+        guard let size = try? plist.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 256_000,
+              let data = try? Data(contentsOf: plist) else { return nil }
+        return (try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])?["SchemeName"] as? String
+    }
+
     private static func preferredProduct(_ schemes: [Scheme], product: String?) -> [Scheme] {
         guard let product else { return schemes }
         let matching = schemes.filter { ($0.product as NSString).deletingPathExtension == product }

@@ -1,12 +1,16 @@
 <p class="lede">Start with the first failing stage in the build log. Check commands under the same macOS user who runs the agent.</p>
 <h2 id="no-build">A push did not build</h2>
 <ul>
-  <li>Check the configured source branch, repository pause state and release mode. Manual mode waits for <strong>Check Now</strong> or a developer job.</li>
+  <li>Check the configured source branch, repository pause state and release mode. Manual mode waits for <strong>Build &amp; Publish…</strong> in ShipHook Server or a Developer release job.</li>
   <li>Verify that the remote branch has the expected SHA and that the agent can fetch it. Generated appcast commits carrying <code>[shiphook skip]</code> or <code>[skip shiphook]</code> are ignored.</li>
   <li>Check the queue and latest build history before retrying. Multiple repositories are processed one pipeline at a time.</li>
 </ul>
 <h2 id="archive-fails">Xcode cannot archive the selected scheme</h2>
 <p>Use <code>xcodebuild -list</code> on the configured project or workspace. If the scheme is missing, share it in Xcode and commit the scheme file. Verify the archive action, Release configuration, package resolution and access to any private dependencies. Review the first compiler, linker or export error in the full build log.</p>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/developer-failed.png"><img src="/assets/media/developer-failed.png" width="2100" height="1444" alt="A failed Developer build with the first package-resolution error visible above Xcode’s exit status" loading="lazy"></a>
+  <figcaption>In Build Activity, select the failed job. This example points to a package-resolution error above the generic Xcode exit status.</figcaption>
+</figure>
 <h2 id="signing-fails">The identity is missing or signing fails</h2>
 <p>Run <code>security find-identity -v -p codesigning</code>. If the identity is absent, check the private key under <strong>My Certificates</strong>, the build user’s keychain availability and the identity’s validity. If signed components use an unexpected team, review the project’s manual signing overrides. See <a href="/wiki/signing/">Signing and notarisation</a>.</p>
 <h2 id="notary-rejected">Notarisation was rejected</h2>
@@ -16,7 +20,7 @@
 <h2 id="developer-jobs">A developer build or upload fails</h2>
 <ul>
   <li><strong>Authentication</strong> Verify the dashboard URL and selected project. Repeat browser approval if the connection was revoked. When using a token, check its scopes and expiry.</li>
-  <li><strong>Commit refused</strong> For a pushed-commit test, use a commit on an allowed test branch. For publishing, select the current remote head of the release branch. To test local edits, use <a href="/wiki/developer/#working-copy">Run Working Copy</a>.</li>
+  <li><strong>Commit refused</strong> For a pushed-commit test, use a commit on an allowed test branch. If the GitHub branch moved during release review, open a new review for its current commit. To test local edits, use <a href="/wiki/developer/#working-copy">Run Working Copy</a>.</li>
   <li><strong>Archive rejected</strong> Check the archive permission, configured bundle identifier and team, the 512 MiB archive limit and any proxy body limits.</li>
   <li><strong>Download missing</strong> Confirm the job finished as a private test and is still within the retention window. GitHub/Sparkle releases use their publishing destinations.</li>
 </ul>

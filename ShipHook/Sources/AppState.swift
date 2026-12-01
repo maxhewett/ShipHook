@@ -69,13 +69,14 @@ final class AppState: ObservableObject {
     private let repositoryIconResolver = RepositoryIconResolver()
     private var buildHistoryByRepository: [String: [BuildRecord]] = [:]
     private var latestBuildByRepository: [String: BuildRecord] = [:]
+    private var pollCheckpoints: [String: RepositoryPollCheckpoint] = [:]
     private var webIconDataByRepositoryID: [String: String] = [:]
     private var buildCommitAuthorLookupInFlight: Set<String> = []
     private var buildCommitAuthorLookupInFlightKeys: Set<String> = []
     private var pollingTask: Task<Void, Never>?
     private var inFlightBuilds: Set<String> = []
     private var checkingRepositoryIDs: Set<String> = []
-    private var queuedBuilds: [String: (repository: RepositoryConfiguration, snapshot: GitHubBranchSnapshot)] = [:]
+    private var queuedBuilds: [String: Bool] = [:]
     private var queuedBuildOrder: [String] = []
     private var activeBuildRepositoryID: String? {
         didSet { updateMenuBarActivity() }
@@ -116,6 +117,10 @@ final class AppState: ObservableObject {
             guard let self else { throw DeveloperJobError("The build Mac is unavailable.") }
             return try self.handleDeveloperCommand(command)
         },
+        releaseSourceHandler: { [weak self] id in
+            guard let self else { throw DeveloperJobError("The build Mac is unavailable.") }
+            return try await self.developerReleaseSource(for: id)
+        },
         projectSetupHandler: { [weak self] setup, identity, profile, sparkle in
             guard let self else { throw DeveloperJobError("The build Mac is unavailable.") }
             return try await self.registerDeveloperProject(setup, identity: identity, profile: profile, sparkle: sparkle)
@@ -137,6 +142,11 @@ final class AppState: ObservableObject {
         }
         loadConfiguration()
         loadBuildHistory()
+        do {
+            pollCheckpoints = try buildHistoryStore.loadPollCheckpoints()
+        } catch {
+            lastGlobalError = "Could not load monitoring checkpoints. \(error.localizedDescription)"
+        }
         refreshSigningIdentities()
         refreshNotarizationProfiles()
         refreshLaunchAtLoginStatus()
@@ -537,8 +547,11 @@ final class AppState: ObservableObject {
         }.value
     }
 
-    func inspectReleaseState(for repository: RepositoryConfiguration) throws -> ReleaseInspection? {
-        try releasePlanner.inspectReleaseState(for: repository)
+    func inspectReleaseStateInBackground(for repository: RepositoryConfiguration) async throws -> ReleaseInspection? {
+        let planner = releasePlanner
+        return try await Task.detached(priority: .utility) {
+            try planner.inspectReleaseState(for: repository)
+        }.value
     }
 
     func defaultAppcastURL(owner: String, repo: String) -> String? {
@@ -614,12 +627,6 @@ final class AppState: ObservableObject {
         registerNotarizationProfile(trimmedProfileName)
     }
 
-    func triggerManualPoll() {
-        Task {
-            await checkRepositories(force: true, repositoryID: nil)
-        }
-    }
-
     func triggerManualPoll(for repositoryID: String) {
         Task {
             await checkRepositories(force: true, repositoryID: repositoryID)
@@ -629,6 +636,20 @@ final class AppState: ObservableObject {
     func triggerManualPollAll() {
         Task {
             await checkRepositories(force: true, repositoryID: nil)
+        }
+    }
+
+    func isRepositoryBusy(_ id: String) -> Bool {
+        checkingRepositoryIDs.contains(id) || inFlightBuilds.contains(id)
+            || queuedBuilds[id] != nil || activeDeveloperJob?.request.repositoryID == id
+    }
+
+    func triggerRepositoryInspection(for id: String? = nil, in project: ShipHookXcodeProject? = nil) {
+        Task {
+            for repository in configuration.repositories where id == nil || repository.id == id {
+                guard (project == nil || project == repository.xcodeProjectGroup), !isRepositoryBusy(repository.id) else { continue }
+                await check(repository: repository, force: true, inspectOnly: true)
+            }
         }
     }
 
@@ -1479,15 +1500,24 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func check(repository: RepositoryConfiguration, force: Bool, inspectOnly: Bool = false) async {
+    private func check(repository: RepositoryConfiguration, force requestedForce: Bool, inspectOnly: Bool = false) async {
         guard checkingRepositoryIDs.insert(repository.id).inserted else { return }
-        defer { checkingRepositoryIDs.remove(repository.id) }
+        defer {
+            checkingRepositoryIDs.remove(repository.id)
+            if !queuedBuildOrder.isEmpty { startNextQueuedBuildIfPossible() }
+        }
+        var force = requestedForce
+        if !inspectOnly, activeBuildRepositoryID == nil, activeDeveloperJob == nil,
+           let queuedForce = queuedBuilds.removeValue(forKey: repository.id) {
+            queuedBuildOrder.removeAll { $0 == repository.id }
+            force = force || queuedForce
+        }
         if !inspectOnly && !force && repository.releaseMode == .manual {
             updateState(for: repository.id) {
                 $0.activity = .idle
                 $0.buildPhase = .idle
                 $0.buildDetail = nil
-                $0.summary = "Manual releases enabled. Use Check Now to inspect this repository."
+                $0.summary = "Automatic releases are off. Start a manual release when you’re ready to publish."
             }
             return
         }
@@ -1562,6 +1592,7 @@ final class AppState: ObservableObject {
             maybeRefreshReleaseExplorer(for: repository.id, force: shouldForceReleaseRefresh)
 
             if shouldIgnore(snapshot: snapshot) {
+                recordPollCheckpoint(for: repository, sha: snapshot.sha)
                 updateState(for: repository.id) {
                     $0.activity = .idle
                     $0.buildPhase = .idle
@@ -1572,22 +1603,32 @@ final class AppState: ObservableObject {
                 return
             }
 
-            if currentState.lastSeenSHA == nil && !repository.buildOnFirstSeen && !force {
-                updateState(for: repository.id) {
-                    $0.summary = "Baseline set to \(snapshot.sha.prefix(7)); waiting for the next push"
+            if !force {
+                let decision = RepositoryPollDecision.evaluate(
+                    sha: snapshot.sha, repository: repository, checkpoint: pollCheckpoints[repository.id],
+                    runtime: currentState, history: buildHistoryByRepository[repository.id, default: []]
+                )
+                switch decision {
+                case .alreadyPublished:
+                    recordPollCheckpoint(for: repository, sha: snapshot.sha)
+                    updateState(for: repository.id) { $0.summary = "Commit \(snapshot.sha.prefix(7)) was already released" }
+                    return
+                case .unchanged:
+                    updateState(for: repository.id) { $0.summary = "No new source commits since \(snapshot.sha.prefix(7))" }
+                    return
+                case .setBaseline:
+                    recordPollCheckpoint(for: repository, sha: snapshot.sha)
+                    updateState(for: repository.id) {
+                        $0.summary = "Baseline set to \(snapshot.sha.prefix(7)); waiting for the next push"
+                    }
+                    return
+                case .build:
+                    break
                 }
-                return
-            }
-
-            if currentState.lastBuiltSHA == snapshot.sha && !force {
-                updateState(for: repository.id) {
-                    $0.summary = "No new pushes since \(snapshot.sha.prefix(7))"
-                }
-                return
             }
 
             if let activeRepositoryID = activeBuildRepositoryID ?? activeDeveloperJob?.request.repositoryID {
-                queuedBuilds[repository.id] = (repository, snapshot)
+                queuedBuilds[repository.id] = force || queuedBuilds[repository.id] == true
                 if !queuedBuildOrder.contains(repository.id) {
                     queuedBuildOrder.append(repository.id)
                 }
@@ -1685,6 +1726,7 @@ final class AppState: ObservableObject {
 
         switch result {
         case let .success(outcome):
+            recordPollCheckpoint(for: repository, sha: outcome.builtSHA)
             if outcome.skippedPublish {
                 updateState(for: repository.id) {
                     $0.activity = .idle
@@ -2113,15 +2155,18 @@ final class AppState: ObservableObject {
     private func startNextQueuedBuildIfPossible() {
         guard activeBuildRepositoryID == nil, activeDeveloperJob == nil else { return }
         if startNextDeveloperJobIfPossible() { return }
-        guard let nextID = queuedBuildOrder.first,
-              let next = queuedBuilds[nextID] else {
-            return
-        }
+        guard let nextID = queuedBuildOrder.first, queuedBuilds[nextID] != nil,
+              !checkingRepositoryIDs.contains(nextID) else { return }
 
-        queuedBuilds.removeValue(forKey: nextID)
-        queuedBuildOrder.removeFirst()
         Task {
-            await check(repository: next.repository, force: true)
+            guard activeBuildRepositoryID == nil, activeDeveloperJob == nil, queuedBuilds[nextID] != nil else { return }
+            if let repository = configuration.repositories.first(where: { $0.id == nextID }) {
+                await check(repository: repository, force: false)
+            } else {
+                queuedBuilds.removeValue(forKey: nextID)
+                queuedBuildOrder.removeAll { $0 == nextID }
+                startNextQueuedBuildIfPossible()
+            }
         }
     }
 
@@ -2315,8 +2360,22 @@ final class AppState: ObservableObject {
             xcodeProductName: repository.xcode?.appName, supportsServerCheck: true, pushTargets: pushTargets,
             supportsReleaseQueries: true, xcodeProject: xcodeGroup, xcodeSiblings: siblings, xcodeBuildContainer: buildContainer,
             prefersCuratedReleaseNotes: repository.preferExistingReleaseNotesFile,
-            customReleaseNotesPath: localNotes, usesCustomServerReleaseNotes: configuredNotes != nil
+            customReleaseNotesPath: localNotes, usesCustomServerReleaseNotes: configuredNotes != nil,
+            supportsReleaseSource: true
         )
+    }
+
+    private func developerReleaseSource(for id: String) async throws -> DeveloperReleaseSource {
+        guard let repository = configuration.repositories.first(where: { $0.id == id }), repository.buildMode == .xcodeArchive else {
+            throw DeveloperJobError("This project has no Xcode archive configuration.")
+        }
+        let snapshot = try await githubAPI.latestBranchSnapshot(owner: repository.owner, repo: repository.repo,
+                                                                branch: repository.branch, token: githubToken(for: repository))
+        guard configuration.repositories.contains(repository) else {
+            throw DeveloperJobError("The project settings changed. Open a new release review.")
+        }
+        return DeveloperReleaseSource(branch: repository.branch, commit: snapshot.sha,
+                                      subject: String((snapshot.message.split(whereSeparator: \.isNewline).first ?? "").prefix(500)))
     }
 
     private func developerServerStatus(for repository: RepositoryConfiguration) -> DeveloperProjectServerStatus {
@@ -2363,8 +2422,7 @@ final class AppState: ObservableObject {
             let log = repoStates[repository.id]?.lastLog ?? ""
             return .releaseLog(DeveloperReleaseLog(status: developerServerStatus(for: repository), log: String(log.suffix(128_000))))
         case .check:
-            guard !checkingRepositoryIDs.contains(repository.id), !inFlightBuilds.contains(repository.id),
-                  queuedBuilds[repository.id] == nil, activeDeveloperJob?.request.repositoryID != repository.id else {
+            guard !isRepositoryBusy(repository.id) else {
                 throw DeveloperJobError("The build Mac is already working on this project.")
             }
             Task { await check(repository: repository, force: true, inspectOnly: true) }
@@ -2755,6 +2813,17 @@ final class AppState: ObservableObject {
         var state = repoStates[repositoryID] ?? .initial(id: repositoryID)
         mutate(&state)
         repoStates[repositoryID] = state
+    }
+
+    private func recordPollCheckpoint(for repository: RepositoryConfiguration, sha: String) {
+        let checkpoint = RepositoryPollCheckpoint(repository: repository, sha: sha)
+        guard pollCheckpoints[repository.id] != checkpoint else { return }
+        pollCheckpoints[repository.id] = checkpoint
+        do {
+            try buildHistoryStore.savePollCheckpoints(pollCheckpoints)
+        } catch {
+            lastGlobalError = "Could not save monitoring checkpoints. \(error.localizedDescription)"
+        }
     }
 
     private func loadBuildHistory() {
