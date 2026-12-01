@@ -1979,7 +1979,9 @@ final class WebDashboardServer {
                 }
             }
             switch try performDeveloper(command) {
-            case let .project(project): return jsonResponse(for: project, request: request)
+            case var .project(project):
+                project.signedInAs = access.username
+                return jsonResponse(for: project, request: request)
             case let .status(status):
                 if route == .check {
                     securityController.recordAuditEvent(action: "developer.check", detail: access.repositoryID, request: request, username: access.username)

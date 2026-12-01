@@ -7,11 +7,15 @@ enum ShipHookDeveloperEntry {
     @MainActor
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
-        guard arguments.first == "--cli" else {
+        guard let mode = arguments.first, mode == "--cli" || mode == "--mcp" else {
             ShipHookDeveloperApp.main()
             return
         }
         Task {
+            if mode == "--mcp" {
+                await DeveloperAgentMCP.run()
+                exit(0)
+            }
             exit(await DeveloperAgentCLI.run(Array(arguments.dropFirst())))
         }
         dispatchMain()
@@ -28,6 +32,8 @@ enum DeveloperAgentCLI {
     private enum Command: String {
         case status, check, jobs, job, wait, log, download, build, publish, run, stop, releases
         case buildLog = "build-log"
+        case publishRequests = "publish-requests"
+        case releaseChanges = "release-changes"
         case importArchive = "import-archive"
         case gitStatus = "git-status", gitLog = "git-log", gitDiff = "git-diff"
         case gitFetch = "git-fetch", gitPull = "git-pull", gitStage = "git-stage", gitUnstage = "git-unstage"
@@ -58,7 +64,9 @@ enum DeveloperAgentCLI {
       log <project-id> <job-id>
       download <project-id> <job-id> <zip-path>
       build <project-id> <preview|test> <branch> <full-commit-sha>
-      publish <project-id> <beta|stable> <branch> <full-commit-sha> --confirm
+      publish <project-id> <beta|stable> <branch> <full-commit-sha>
+      publish-requests <project-id>
+      release-changes <project-id>
       run <project-id> <branch> <expected-head>
       stop <project-id> <run-job-id>
       import-archive <project-id> <xcarchive-path>
@@ -79,7 +87,8 @@ enum DeveloperAgentCLI {
       git-push <project-id> <confirmation-from-review>
 
     Enable local agent access and any additional permissions in Server Status.
-    Commands return JSON on stdout. Errors are JSON on stderr with a nonzero exit status.
+    Commands return JSON on stdout (also accept --json). Errors are JSON on stderr.
+    Publish requests are approved in the app. Use --mcp for MCP over stdio.
     """
 
     private struct ProjectSummary: Encodable {
@@ -104,6 +113,7 @@ enum DeveloperAgentCLI {
         let releaseBranch: String
         let testBranches: [String]
         let releaseTagPrefix: String?
+        let signedInAs: String?
         let signingNotice: String?
         let canPublish: Bool
         let canImportArchive: Bool
@@ -186,63 +196,66 @@ enum DeveloperAgentCLI {
         let confirmation: String
     }
 
-    static func run(_ arguments: [String]) async -> Int32 {
+    static func run(_ rawArguments: [String]) async -> Int32 {
+        var arguments = rawArguments
+        if arguments.first == "--json" { arguments.removeFirst() }
+        else if arguments.last == "--json" { arguments.removeLast() }
         if arguments.isEmpty || arguments == ["help"] || arguments == ["--help"] {
             print(usage)
             return 0
         }
         do {
-            let data = UserDefaults.standard.data(forKey: SavedDeveloperProject.defaultsKey) ?? Data("[]".utf8)
-            let projects = try JSONDecoder().decode([SavedDeveloperProject].self, from: data).filter { $0.agentAccess == true }
-            if arguments == ["projects"] {
-                try write(projects.map(ProjectSummary.init))
-                return 0
-            }
-            guard let command = Command(rawValue: arguments[0]) else {
-                throw DeveloperJobError("Unknown command. Use --cli help.")
-            }
-            guard arguments.count >= 2, let id = UUID(uuidString: arguments[1]) else { throw invalidArguments() }
-            guard let saved = projects.first(where: { $0.id == id }) else {
-                throw DeveloperJobError("This project is unavailable to agents. Enable local agent access in Server Status.")
-            }
-            let input = Array(arguments.dropFirst(2))
-            if command.rawValue.hasPrefix("git-") {
-                try await executeGit(command, input: input, saved: saved)
-            } else {
-                try await executeServer(command, input: input, saved: saved)
-            }
+            try writeLine(await execute(arguments), to: .standardOutput)
             return 0
         } catch {
-            try? write(["error": error.localizedDescription], to: .standardError)
+            try? writeLine(encode(["error": error.localizedDescription]), to: .standardError)
             return 1
         }
     }
 
-    private static func executeGit(_ command: Command, input: [String], saved: SavedDeveloperProject) async throws {
+    static func execute(_ arguments: [String]) async throws -> Data {
+        let data = UserDefaults.standard.data(forKey: SavedDeveloperProject.defaultsKey) ?? Data("[]".utf8)
+        let projects = try JSONDecoder().decode([SavedDeveloperProject].self, from: data).filter { $0.agentAccess == true }
+        if arguments == ["projects"] { return try encode(projects.map(ProjectSummary.init)) }
+        guard let name = arguments.first, let command = Command(rawValue: name) else {
+            throw DeveloperJobError("Unknown command. Use --cli help.")
+        }
+        guard arguments.count >= 2, let id = UUID(uuidString: arguments[1]) else { throw invalidArguments() }
+        guard let saved = projects.first(where: { $0.id == id }) else {
+            throw DeveloperJobError("This project is unavailable to agents. Enable local agent access in Server Status.")
+        }
+        let input = Array(arguments.dropFirst(2))
+        if command.rawValue.hasPrefix("git-") {
+            return try await executeGit(command, input: input, saved: saved)
+        }
+        return try await executeServer(command, input: input, saved: saved)
+    }
+
+    private static func executeGit(_ command: Command, input: [String], saved: SavedDeveloperProject) async throws -> Data {
         if command.needsGitWrite && saved.agentPermissions?.gitWrites != true {
             throw DeveloperJobError("Enable agent Git changes, pulls and pushes in Server Status for this project.")
         }
         let checkout = try await linkedCheckout(saved)
         switch command {
         case .gitPushReview, .gitPush:
-            try await reviewPush(command, input: input, saved: saved, checkout: checkout)
+            return try await reviewPush(command, input: input, saved: saved, checkout: checkout)
         case .gitStatus:
             guard input.isEmpty else { throw invalidArguments() }
-            try write(GitStatus(checkout))
+            return try encode(GitStatus(checkout))
         case .gitLog:
             let kind = input.first ?? "history"
             guard input.count <= 2, ["history", "outgoing"].contains(kind) else { throw invalidArguments() }
             let limit = input.count == 2 ? Int(input[1]) : 50
             guard let limit, (1...500).contains(limit) else { throw invalidArguments() }
             let history = try DeveloperGit.history(kind == "outgoing" ? .outgoing : .head, limit: limit, at: checkout.path)
-            try write(history.map(CommitSummary.init))
+            return try encode(history.map(CommitSummary.init))
         case .gitDiff:
             guard input.count == 2, ["staged", "unstaged"].contains(input[0]),
                   let change = checkout.changes.first(where: { $0.path == input[1] }) else { throw invalidArguments() }
-            try write(["patch": DeveloperGit.diff(change, staged: input[0] == "staged", at: checkout)])
+            return try encode(["patch": DeveloperGit.diff(change, staged: input[0] == "staged", at: checkout)])
         default:
             try performGitWrite(command, input: input, checkout: checkout)
-            try write(GitStatus(DeveloperGit.inspect(checkout.path)))
+            return try encode(GitStatus(DeveloperGit.inspect(checkout.path)))
         }
     }
 
@@ -307,7 +320,7 @@ enum DeveloperAgentCLI {
         }
     }
 
-    private static func reviewPush(_ command: Command, input: [String], saved: SavedDeveloperProject, checkout: DeveloperCheckout) async throws {
+    private static func reviewPush(_ command: Command, input: [String], saved: SavedDeveloperProject, checkout: DeveloperCheckout) async throws -> Data {
         guard input.count == (command == .gitPush ? 1 : 0) else { throw invalidArguments() }
         let defaults = UserDefaults.standard
         let options = DeveloperPushOptions(
@@ -321,17 +334,17 @@ enum DeveloperAgentCLI {
         }.value
         let confirmation = fingerprint(try jsonEncoder().encode(review) + Data(saved.id.uuidString.utf8) + Data(checkout.path.path.utf8))
         if command == .gitPushReview {
-            try write(PushReviewOutput(projectID: saved.id, review: review, message: review.message, confirmation: confirmation))
+            return try encode(PushReviewOutput(projectID: saved.id, review: review, message: review.message, confirmation: confirmation))
         } else {
             guard input[0] == confirmation else {
                 throw DeveloperJobError("The push review changed. Review it again before pushing.")
             }
             try DeveloperGit.push(checkout, plan: review.plan)
-            try write(GitStatus(DeveloperGit.inspect(checkout.path)))
+            return try encode(GitStatus(DeveloperGit.inspect(checkout.path)))
         }
     }
 
-    private static func executeServer(_ command: Command, input: [String], saved: SavedDeveloperProject) async throws {
+    private static func executeServer(_ command: Command, input: [String], saved: SavedDeveloperProject) async throws -> Data {
         if [.run, .stop, .importArchive].contains(command), saved.agentPermissions?.localBuilds != true {
             throw DeveloperJobError("Enable agents to send working copies and Xcode archives in Server Status for this project.")
         }
@@ -344,8 +357,8 @@ enum DeveloperAgentCLI {
             guard input.isEmpty else { throw invalidArguments() }
             let project = try await loadProject(api, saved: saved)
             let status = project.supportsServerCheck == true ? try await api.serverStatus() : project.serverStatus
-            try write(ProjectStatus(project: ProjectSummary(saved), repositoryID: project.id, releaseBranch: project.releaseBranch,
-                                    testBranches: project.testBranches, releaseTagPrefix: project.releaseTagPrefix,
+            return try encode(ProjectStatus(project: ProjectSummary(saved), repositoryID: project.id, releaseBranch: project.releaseBranch,
+                                    testBranches: project.testBranches, releaseTagPrefix: project.releaseTagPrefix, signedInAs: project.signedInAs,
                                     signingNotice: project.setupNotice, canPublish: project.canPublish, canImportArchive: project.canImportArchive,
                                     canRunWorkingCopy: project.canRunWorkingCopy == true, supportsPreviewBuilds: project.supportsPreviewBuilds == true,
                                     supportsServerCheck: project.supportsServerCheck == true, supportsReleaseQueries: project.supportsReleaseQueries == true,
@@ -353,18 +366,41 @@ enum DeveloperAgentCLI {
         case .check:
             guard input.isEmpty else { throw invalidArguments() }
             try await api.checkServer()
-            try write(["accepted": true])
+            return try encode(["accepted": true])
         case .jobs:
             guard input.isEmpty else { throw invalidArguments() }
-            try await write(api.jobs())
+            return try await encode(api.jobs())
         case .releases:
             guard input.isEmpty else { throw invalidArguments() }
-            try await write(api.releases())
+            return try await encode(api.releases())
         case .buildLog:
             guard input.isEmpty else { throw invalidArguments() }
-            try await write(api.buildLog())
-        case .build, .publish:
-            try await write(submit(command, input: input, saved: saved, api: api))
+            return try await encode(api.buildLog())
+        case .build:
+            let request = try jobRequest(input, saved: saved, actions: [.preview, .test])
+            return try await encode(api.submit(request))
+        case .publish:
+            if input.last == "--confirm" {
+                throw DeveloperJobError("Publish approval has moved to the Mac app. Run publish without --confirm to create a request.")
+            }
+            let request = try jobRequest(input, saved: saved, actions: [.beta, .stable])
+            let project = try await loadProject(api, saved: saved)
+            guard project.canPublish, project.releaseBranch == request.branch else {
+                throw DeveloperJobError("Use the configured release branch and a server connection with publish permission.")
+            }
+            let release = try DeveloperReleaseRequest.save(request, projectID: saved.id)
+            return try encode(release)
+        case .publishRequests:
+            guard input.isEmpty else { throw invalidArguments() }
+            return try encode(DeveloperReleaseRequest.pending(projectID: saved.id))
+        case .releaseChanges:
+            guard input.isEmpty else { throw invalidArguments() }
+            let project = try await loadProject(api, saved: saved)
+            let checkout = try await linkedCheckout(saved)
+            let comparison = try await Task.detached {
+                try DeveloperGit.releaseChanges(for: checkout, commit: checkout.head, prefix: project.releaseTagPrefix)
+            }.value
+            return try encode(comparison)
         case .run:
             guard input.count == 2 else { throw invalidArguments() }
             let checkout = try await linkedCheckout(saved)
@@ -377,42 +413,35 @@ enum DeveloperAgentCLI {
             let snapshot = try await Task.detached {
                 try DeveloperGit.workingCopySnapshot(checkout, enabledBranches: project.testBranches, releaseBranch: project.releaseBranch)
             }.value
-            try await write(api.runWorkingCopy(snapshot))
+            return try await encode(api.runWorkingCopy(snapshot))
         case .importArchive:
             guard input.count == 1 else { throw invalidArguments() }
             let project = try await loadProject(api, saved: saved)
             guard project.canImportArchive else { throw DeveloperJobError("This server connection has no Xcode archive import permission.") }
-            try await write(api.importArchive(fileURL(input[0])) { _ in })
+            return try await encode(api.importArchive(fileURL(input[0])) { _ in })
         case .job, .wait, .log, .download, .stop:
-            try await executeJobCommand(command, input: input, api: api)
+            return try await executeJobCommand(command, input: input, api: api)
         default:
             throw invalidArguments()
         }
     }
 
-    private static func submit(_ command: Command, input: [String], saved: SavedDeveloperProject, api: DeveloperAPI) async throws -> DeveloperJob {
-        let publishing = command == .publish
-        guard input.count == (publishing ? 4 : 3), let action = DeveloperJobAction(rawValue: input[0]) else { throw invalidArguments() }
-        if publishing {
-            guard (action == .beta || action == .stable), input[3] == "--confirm" else { throw invalidArguments() }
-        } else {
-            guard action == .preview || action == .test else { throw invalidArguments() }
+    private static func jobRequest(
+        _ input: [String], saved: SavedDeveloperProject, actions: [DeveloperJobAction]
+    ) throws -> DeveloperJobRequest {
+        guard input.count == 3, let action = DeveloperJobAction(rawValue: input[0]), actions.contains(action) else {
+            throw invalidArguments()
         }
         let branch = input[1]
         let commit = input[2].lowercased()
-        guard !branch.isEmpty, commit.utf8.count == 40, commit.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+        guard !branch.isEmpty, commit.utf8.count == 40,
+              commit.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw DeveloperJobError("Supply the pushed branch and its full commit SHA.")
         }
-        if publishing {
-            let project = try await loadProject(api, saved: saved)
-            guard project.canPublish, project.releaseBranch == branch else {
-                throw DeveloperJobError("Use the configured release branch and a server connection with publish permission.")
-            }
-        }
-        return try await api.submit(DeveloperJobRequest(repositoryID: saved.projectID, branch: branch, commit: commit, action: action))
+        return DeveloperJobRequest(repositoryID: saved.projectID, branch: branch, commit: commit, action: action)
     }
 
-    private static func executeJobCommand(_ command: Command, input: [String], api: DeveloperAPI) async throws {
+    private static func executeJobCommand(_ command: Command, input: [String], api: DeveloperAPI) async throws -> Data {
         guard let argument = input.first, let id = UUID(uuidString: argument) else { throw invalidArguments() }
         switch command {
         case .wait:
@@ -422,7 +451,7 @@ enum DeveloperAgentCLI {
             let deadline = clock.now + .seconds(timeout)
             while true {
                 let job = try await lookupJob(id, api: api)
-                if job.state.isFinished { try write(job); return }
+                if job.state.isFinished { return try encode(job) }
                 guard clock.now < deadline else { throw DeveloperJobError("The job is still active. Use job or wait to check again.") }
                 try await clock.sleep(until: min(deadline, clock.now + .seconds(2)))
             }
@@ -434,18 +463,18 @@ enum DeveloperAgentCLI {
                 throw DeveloperJobError("Choose a completed downloadable job and a .zip output path.")
             }
             try await api.download(job, to: output, replaceExisting: false)
-            try write(["path": output.path])
+            return try encode(["path": output.path])
         default:
             guard input.count == 1 else { throw invalidArguments() }
             let job = try await lookupJob(id, api: api)
             switch command {
-            case .job: try write(job)
-            case .log: try await write(["jobID": id.uuidString, "log": api.log(for: job)])
+            case .job: return try encode(job)
+            case .log: return try await encode(["jobID": id.uuidString, "log": api.log(for: job)])
             case .stop:
                 guard job.request.action == .workingCopy, !job.state.isFinished else {
                     throw DeveloperJobError("Choose a queued or running working-copy build.")
                 }
-                try await write(api.stopWorkingCopy(id))
+                return try await encode(api.stopWorkingCopy(id))
             default: throw invalidArguments()
             }
         }
@@ -510,8 +539,12 @@ enum DeveloperAgentCLI {
         return encoder
     }
 
-    private static func write(_ result: some Encodable, to handle: FileHandle = .standardOutput) throws {
-        var data = try jsonEncoder().encode(result)
+    private static func encode(_ result: some Encodable) throws -> Data {
+        try jsonEncoder().encode(result)
+    }
+
+    private static func writeLine(_ json: Data, to handle: FileHandle) throws {
+        var data = json
         data.append(0x0A)
         try handle.write(contentsOf: data)
     }

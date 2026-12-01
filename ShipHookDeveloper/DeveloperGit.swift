@@ -304,13 +304,43 @@ enum DeveloperBranchSync: Sendable {
 
 struct DeveloperGitHubDetails: Sendable {
     let pullRequest: DeveloperPullRequest?
-    let lastRelease: String?
-    let releaseChanges: String?
+    let error: String?
+}
+
+enum DeveloperGitRemoteError: LocalizedError {
+    case rateLimited
+    case timedOut(TimeInterval)
+    case authentication
+
+    var errorDescription: String? {
+        switch self {
+        case .rateLimited:
+            "GitHub rate-limited this request. Wait before retrying. For unauthenticated requests, you can add a GitHub token in Settings."
+        case let .timedOut(seconds):
+            "The remote stopped responding for \(Int(seconds)) seconds. Check your network or SSH connection, then retry. You can use a GitHub token in Settings to connect over HTTPS."
+        case .authentication:
+            "GitHub rejected the credentials for this request. Check your SSH key or GitHub token and its repository access."
+        }
+    }
+
+    static func classify(_ error: CommandError) -> Self? {
+        if case let .timedOut(seconds) = error { return .timedOut(seconds) }
+        guard case let .nonZeroExit(result) = error else { return nil }
+        let output = result.output.lowercased()
+        if output.contains("rate limit") || output.contains("too many requests") ||
+            output.contains("http 429") || output.contains("returned error: 429") {
+            return .rateLimited
+        }
+        if output.contains("permission denied (publickey") || output.contains("authentication failed") ||
+            output.contains("could not read username") || output.contains("bad credentials") ||
+            output.contains("invalid username or token") || output.contains("http 401") {
+            return .authentication
+        }
+        return nil
+    }
 }
 
 enum DeveloperGit {
-    private static let runner = ProcessCommandRunner()
-
     static func checkoutRoot(_ location: URL) throws -> URL {
         let root = try git(["rev-parse", "--show-toplevel"], at: location)
         return URL(fileURLWithPath: root, isDirectory: true)
@@ -366,16 +396,20 @@ enum DeveloperGit {
 
     static func checkOrigin(_ checkout: DeveloperCheckout, cancellation: CommandCancellation) throws -> DeveloperBranchSync {
         let ref = "refs/heads/\(checkout.branch)"
-        let output = try git(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=8", "ls-remote", "--refs", "origin", ref],
-                             at: checkout.path, environment: ["GIT_ASKPASS": "/usr/bin/false", "SSH_ASKPASS_REQUIRE": "never"],
-                             cancellation: cancellation)
-        guard let revision = output.split(separator: "\t").first, !revision.isEmpty else { return .localOnly }
-        let sha = String(revision)
+        let output = try remoteGit(["ls-remote", "--refs", "origin", ref], at: checkout.path,
+                                   cancellation: cancellation, idleTimeout: 15)
+        guard let sha = branchRevision(in: output, ref: ref) else { return .localOnly }
         guard [40, 64].contains(sha.utf8.count), sha.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw DeveloperJobError("Couldn’t read the branch revision from origin.")
         }
         if sha == checkout.trackingHead, let status = checkout.branchSync { return status }
         return compare(checkout.head, with: sha, at: checkout.path) ?? .remoteUpdated
+    }
+
+    private static func branchRevision(in output: String, ref: String) -> String? {
+        let suffix = "\t" + ref
+        return output.split(whereSeparator: \.isNewline).first { $0.hasSuffix(suffix) }
+            .map { String($0.dropLast(suffix.count)) }
     }
 
     private static func compare(_ head: String, with remote: String, at path: URL) -> DeveloperBranchSync? {
@@ -385,23 +419,84 @@ enum DeveloperGit {
         return .counts(ahead: counts[0], behind: counts[1])
     }
 
-    static func githubDetails(for checkout: DeveloperCheckout, releaseTagPrefix: String?) -> DeveloperGitHubDetails {
-        let path = checkout.path
-        let tag = latestReleaseTag(slug: checkout.slug, prefix: releaseTagPrefix, at: path)
-        let comparison: String?
-        if let tag, !tag.isEmpty,
-           let releasedCommit = try? git(["rev-parse", "--verify", "refs/tags/\(tag)^{commit}"], at: path) {
-            let summary = try? git(["--no-pager", "log", "--oneline", "-n", "30", "\(releasedCommit)..\(checkout.head)", "--"], at: path)
-            let changes = try? git(["--no-pager", "diff", "--stat", "\(releasedCommit)...\(checkout.head)", "--"], at: path)
-            comparison = [summary, changes].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
-        } else {
-            comparison = nil
+    static func githubDetails(for checkout: DeveloperCheckout) -> DeveloperGitHubDetails {
+        guard !checkout.branch.isEmpty else { return .init(pullRequest: nil, error: "Switch to a branch to look up its pull request.") }
+        do {
+            let json = try gh(["pr", "list", "--head", checkout.branch, "--state", "open", "--limit", "1", "--repo", checkout.slug,
+                               "--json", "number,title,url,reviewDecision,statusCheckRollup"], at: checkout.path)
+            let pullRequest = try JSONDecoder().decode([DeveloperPullRequest].self, from: Data(json.utf8)).first
+            return .init(pullRequest: pullRequest, error: nil)
+        } catch {
+            if let remoteError = error as? DeveloperGitRemoteError {
+                return .init(pullRequest: nil, error: remoteError.localizedDescription)
+            }
+            if (try? gh(["--version"], at: checkout.path)) == nil {
+                return .init(pullRequest: nil, error: "Install the GitHub CLI, then run gh auth login in Terminal.")
+            }
+            if (try? gh(["auth", "status", "--hostname", "github.com"], at: checkout.path)) == nil {
+                return .init(pullRequest: nil, error: "Sign in with gh auth login in Terminal, then refresh the checkout.")
+            }
+            return .init(pullRequest: nil, error: "GitHub didn’t return pull requests. Check your repository access and connection.")
         }
-        let prJSON = checkout.branch.isEmpty ? nil : try? gh([
-            "pr", "view", checkout.branch, "--repo", checkout.slug, "--json", "number,title,url,reviewDecision,statusCheckRollup"
-        ], at: path)
-        let pullRequest = prJSON.flatMap { try? JSONDecoder().decode(DeveloperPullRequest.self, from: Data($0.utf8)) }
-        return DeveloperGitHubDetails(pullRequest: pullRequest, lastRelease: tag, releaseChanges: comparison)
+    }
+
+    static func releaseChanges(for checkout: DeveloperCheckout, commit: String, prefix: String?) throws -> DeveloperReleaseChanges {
+        let tag = latestReleaseTag(slug: checkout.slug, prefix: prefix, at: checkout.path)
+        guard let tag, let released = try? git(["rev-parse", "--verify", "refs/tags/\(tag)^{commit}"], at: checkout.path) else {
+            return .init(tag: tag, commits: [])
+        }
+        let log = try git(["log", "--format=%H%x09%s", "-n", "50", "\(released)..\(commit)", "--"], at: checkout.path)
+        return .init(tag: tag, commits: sourceCommits(from: log).map { "\($0.id.prefix(7)) \($0.title)" })
+    }
+
+    static func releasePreview(for request: DeveloperJobRequest, project: DeveloperProject, checkout: DeveloperCheckout) -> DeveloperReleasePreview {
+        let target = project.pushTargets?.first { $0.name == project.name && $0.branch == request.branch && $0.scheme == project.xcodeScheme }
+        let changes = try? releaseChanges(for: checkout, commit: request.commit, prefix: project.releaseTagPrefix)
+        let previous = request.action == .beta ? target?.publishedBetaVersion : target?.publishedVersion
+        var preview = DeveloperReleasePreview(lastRelease: previous ?? changes?.tag, commitChanges: changes?.commits ?? [],
+                                              autoIncrementsBuild: target?.autoIncrementBuild == true)
+        if let scheme = project.xcodeScheme {
+            let worktree = FileManager.default.temporaryDirectory.appendingPathComponent("shiphook-review-\(UUID().uuidString)")
+            if (try? git(["worktree", "add", "--detach", "--quiet", worktree.path, request.commit], at: checkout.path)) != nil {
+                defer { _ = try? git(["worktree", "remove", "--force", worktree.path], at: checkout.path) }
+                let version = try? ProjectInspector().releaseVersion(at: worktree, scheme: scheme, product: project.xcodeProductName,
+                    configuration: target?.configuration ?? "Release", containerPath: project.xcodeBuildContainer)
+                preview.version = version?.version
+                preview.build = version?.build
+            }
+        }
+        addReleaseNotes(to: &preview, request: request, project: project, path: checkout.path)
+        return preview
+    }
+
+    private static func addReleaseNotes(to preview: inout DeveloperReleasePreview, request: DeveloperJobRequest,
+                                        project: DeveloperProject, path: URL) {
+        var curated = project.customReleaseNotesPath
+        if project.usesCustomServerReleaseNotes != true, project.prefersCuratedReleaseNotes == true,
+           let version = preview.version {
+            let prefix = project.releaseTagPrefix ?? "v"
+            let directory = prefix.hasSuffix("-v") ? "docs/apps/\(prefix.dropLast(2))" : "docs"
+            let channel = request.action == .beta ? "/beta" : ""
+            let versionName = version.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "-", options: .regularExpression)
+            curated = "\(directory)\(channel)/release-notes/\(versionName).html"
+        }
+        if let curated {
+            let object = "\(request.commit):\(curated)"
+            if let sizeText = try? git(["cat-file", "-s", object], at: path), let size = Int(sizeText), size > 0 {
+                preview.notesSource = "Curated Release Notes · \(curated)"
+                if size <= 128_000 {
+                    preview.notes = (try? git(["show", object], at: path)).map { String($0.prefix(16_000)) }
+                }
+                return
+            }
+        }
+        if project.usesCustomServerReleaseNotes == true {
+            preview.notesSource = "Configured on the build Mac"
+        } else {
+            preview.notesSource = "Commit Message · Source for Generated Notes"
+            let source = (try? git(["rev-list", "--no-merges", "-n", "1", request.commit, "--"], at: path)) ?? request.commit
+            preview.notes = (try? commitDetails(source, at: path).message).map { String($0.prefix(16_000)) }
+        }
     }
 
     static func workingCopySnapshot(_ checkout: DeveloperCheckout, enabledBranches: [String], releaseBranch: String) throws -> DeveloperWorkingCopyBuild {
@@ -752,7 +847,7 @@ enum DeveloperGit {
             throw DeveloperJobError("Finish the current Git operation before editing the commit.")
         }
         // Refresh remote refs before rewriting a commit someone else might already have pushed.
-        _ = try git(["fetch", "--prune", "--no-tags", "origin"], at: checkout.path)
+        _ = try remoteGit(["fetch", "--prune", "--no-tags", "origin"], at: checkout.path)
         try checkHead(checkout)
         let containingRefs = try git(["for-each-ref", "--contains", checkout.head, "--format=%(refname)",
                                       "refs/remotes", "refs/tags"], at: checkout.path)
@@ -800,7 +895,7 @@ enum DeveloperGit {
     static func pushTag(_ name: String, at checkout: DeveloperCheckout) throws {
         try verifyPushDestination(checkout)
         let ref = "refs/tags/\(name)"
-        _ = try git(["push", "origin", "\(ref):\(ref)"], at: checkout.path)
+        _ = try remoteGit(["push", "origin", "\(ref):\(ref)"], at: checkout.path)
     }
 
     private static func listStashes(at path: URL) throws -> [DeveloperStash] {
@@ -843,7 +938,7 @@ enum DeveloperGit {
 
     static func updateSubmodule(_ module: DeveloperSubmodule, at checkout: DeveloperCheckout) throws {
         try checkHead(checkout)
-        _ = try git(["submodule", "update", "--init", "--recursive", "--checkout", "--", module.id], at: checkout.path)
+        _ = try remoteGit(["submodule", "update", "--init", "--recursive", "--checkout", "--", module.id], at: checkout.path)
     }
 
     static func integrate(_ operation: DeveloperGitOperation, revision: String, at checkout: DeveloperCheckout) throws {
@@ -894,7 +989,7 @@ enum DeveloperGit {
         default:
             options = ["--ff-only"]
         }
-        _ = try git(["pull", "--no-autostash"] + options + ["origin", "refs/heads/\(checkout.branch)"], at: checkout.path)
+        _ = try remoteGit(["pull", "--no-autostash"] + options + ["origin", "refs/heads/\(checkout.branch)"], at: checkout.path)
     }
 
     private static func checkHead(_ checkout: DeveloperCheckout) throws {
@@ -905,8 +1000,18 @@ enum DeveloperGit {
         }
     }
 
-    static func fetch(_ checkout: DeveloperCheckout, all: Bool = false) throws {
-        _ = try git(["fetch", "--tags"] + (all ? ["--all"] : ["origin"]), at: checkout.path)
+    static func fetch(_ checkout: DeveloperCheckout, all: Bool = false, cancellation: CommandCancellation? = nil,
+                      onProgress: ((String) -> Void)? = nil) throws {
+        _ = try remoteGit(["fetch", "--tags"] + (all ? ["--all"] : ["origin"]), at: checkout.path,
+                          cancellation: cancellation, onOutput: onProgress.map { report in { chunk in
+            for line in chunk.split(whereSeparator: \.isNewline).reversed() {
+                let phases = ["Receiving objects", "Resolving deltas", "Counting objects", "Compressing objects"]
+                guard let phase = phases.first(where: { line.contains($0 + ":") }),
+                      let percent = line.range(of: #"\b[0-9]{1,3}%"#, options: .regularExpression) else { continue }
+                report("\(phase) · \(line[percent])")
+                return
+            }
+        } })
     }
 
     static func preparePush(_ checkout: DeveloperCheckout, integrateFeedUpdates: Bool) throws -> DeveloperPushPlan {
@@ -921,7 +1026,7 @@ enum DeveloperGit {
         let previous = try? git(["rev-parse", "--verify", tracking], at: checkout.path)
         let upstream: String?
         if try remoteBranchTip(checkout) != nil {
-            _ = try git(["fetch", "--no-tags", "origin", "+\(ref):\(tracking)"], at: checkout.path)
+            _ = try remoteGit(["fetch", "--no-tags", "origin", "+\(ref):\(tracking)"], at: checkout.path)
             upstream = try git(["rev-parse", "--verify", tracking], at: checkout.path)
         } else {
             guard previous == nil else {
@@ -969,7 +1074,7 @@ enum DeveloperGit {
 
         let branchRef = "refs/heads/\(checkout.branch)"
         let tracking = "refs/remotes/origin/\(checkout.branch)"
-        _ = try git(["fetch", "--no-tags", "origin", "+\(branchRef):\(tracking)"], at: checkout.path)
+        _ = try remoteGit(["fetch", "--no-tags", "origin", "+\(branchRef):\(tracking)"], at: checkout.path)
         guard try git(["rev-parse", "--verify", tracking], at: checkout.path) == update.commit,
               checkout.trackingHead.map({ isAncestor($0, of: update.commit, at: checkout.path) }) != false,
               let base = try? git(["merge-base", checkout.head, update.commit], at: checkout.path), !base.isEmpty,
@@ -1009,8 +1114,9 @@ enum DeveloperGit {
         guard githubSlug(remote)?.caseInsensitiveCompare(checkout.slug) == .orderedSame else {
             throw DeveloperJobError("The GitHub origin changed. Refresh the checkout before pushing.")
         }
-        let output = try git(["ls-remote", "--refs", "origin", "refs/heads/\(checkout.branch)"], at: checkout.path)
-        return output.split(separator: "\t").first.map(String.init)
+        let ref = "refs/heads/\(checkout.branch)"
+        let output = try remoteGit(["ls-remote", "--refs", "origin", ref], at: checkout.path, idleTimeout: 15)
+        return branchRevision(in: output, ref: ref)
     }
 
     static func pushVersionWarnings(_ plan: DeveloperPushPlan, targets: [DeveloperPushTarget], checkout: DeveloperCheckout) -> [String] {
@@ -1106,7 +1212,7 @@ enum DeveloperGit {
                 throw DeveloperJobError("The commits do not include the reviewed origin history. Pull before pushing.")
             }
         }
-        _ = try git(["push", "origin", "\(head):refs/heads/\(checkout.branch)"], at: checkout.path)
+        _ = try remoteGit(["push", "origin", "\(head):refs/heads/\(checkout.branch)"], at: checkout.path)
     }
 
     private static func verifyPushDestination(_ checkout: DeveloperCheckout) throws {
@@ -1131,15 +1237,85 @@ enum DeveloperGit {
     }
 
     private static func git(_ arguments: [String], at path: URL, environment: [String: String] = [:],
-                            cancellation: CommandCancellation? = nil) throws -> String {
+                            cancellation: CommandCancellation? = nil, idleTimeout: TimeInterval? = nil,
+                            removingEnvironment: [String] = [], onOutput: ((String) -> Void)? = nil) throws -> String {
         let gitEnvironment = environment.merging(["GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1"]) { value, _ in value }
-        return try (cancellation.map { ProcessCommandRunner(cancellation: $0) } ?? runner)
+        return try ProcessCommandRunner(cancellation: cancellation, idleTimeout: idleTimeout,
+                                        noninteractive: idleTimeout != nil, removingEnvironment: removingEnvironment)
             .run("/usr/bin/git", arguments: arguments, currentDirectory: path.path,
-                              environment: gitEnvironment).output.trimmingCharacters(in: .newlines)
+                 environment: gitEnvironment, onOutput: onOutput).output.trimmingCharacters(in: .newlines)
+    }
+
+    private static func remoteGit(_ arguments: [String], at path: URL, cancellation: CommandCancellation? = nil,
+                                  idleTimeout: TimeInterval = 45, onOutput: ((String) -> Void)? = nil) throws -> String {
+        let token = DeveloperGitHubCredentials.load()
+        let authorization = token.map { Data("x-access-token:\($0)".utf8).base64EncodedString() }
+        var environment = ["GIT_ASKPASS": "/usr/bin/false", "SSH_ASKPASS_REQUIRE": "never", "GCM_INTERACTIVE": "never"]
+        let inherited = ProcessInfo.processInfo.environment
+        if inherited["GIT_SSH_COMMAND"] == nil, inherited["GIT_SSH"] == nil,
+           (try? git(["config", "--get", "core.sshCommand"], at: path)) == nil {
+            environment["GIT_SSH_COMMAND"] = "/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2"
+        }
+        var config = [("http.lowSpeedLimit", "1"), ("http.lowSpeedTime", String(Int(idleTimeout)))]
+        if let authorization {
+            config += [
+                ("url.https://github.com/.insteadOf", "git@github.com:"),
+                ("url.https://github.com/.insteadOf", "ssh://git@github.com/"),
+                ("url.https://github.com/.insteadOf", "ssh://git@github.com:22/"),
+                ("http.https://github.com/.extraHeader", ""),
+                ("http.https://github.com/.extraHeader", "Authorization: Basic \(authorization)"),
+                ("http.https://github.com/.followRedirects", "false")
+            ]
+            for key in ["GIT_TRACE", "GIT_TRACE_CURL", "GIT_TRACE_PACKET", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF"] {
+                environment[key] = "0"
+            }
+            environment["GIT_TRACE_REDACT"] = "1"
+        }
+        guard let offset = Int(inherited["GIT_CONFIG_COUNT"] ?? "0"), offset >= 0, offset <= Int.max - config.count else {
+            throw DeveloperJobError("Git’s environment has an invalid configuration count.")
+        }
+        for (index, entry) in config.enumerated() {
+            environment["GIT_CONFIG_KEY_\(offset + index)"] = entry.0
+            environment["GIT_CONFIG_VALUE_\(offset + index)"] = entry.1
+        }
+        environment["GIT_CONFIG_COUNT"] = String(offset + config.count)
+        var command = arguments
+        if command.first == "fetch" || command.first == "pull" || command.first == "push" {
+            command.insert("--progress", at: 1)
+        }
+        do {
+            return try git(command, at: path, environment: environment, cancellation: cancellation,
+                           idleTimeout: idleTimeout, removingEnvironment: token == nil ? [] : ["GIT_CURL_VERBOSE"], onOutput: onOutput)
+        } catch let error as CommandError {
+            throw remoteFailure(error, secrets: [token, authorization])
+        }
+    }
+
+    private static func remoteFailure(_ error: CommandError, secrets: [String?]) -> any Error {
+        if let reason = DeveloperGitRemoteError.classify(error) { return reason }
+        if case var .nonZeroExit(result) = error {
+            for secret in secrets.compactMap({ $0 }) where !secret.isEmpty {
+                result.output = result.output.replacingOccurrences(of: secret, with: "[redacted]")
+            }
+            return CommandError.nonZeroExit(result)
+        }
+        return error
     }
 
     private static func gh(_ arguments: [String], at path: URL) throws -> String {
         let executable = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/opt/local/bin/gh"].first(where: FileManager.default.isExecutableFile(atPath:)) ?? "gh"
-        return try runner.run(executable, arguments: arguments, currentDirectory: path.path, environment: ["GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"]).output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = DeveloperGitHubCredentials.load()
+        var environment = ["GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"]
+        if let token {
+            environment["GH_TOKEN"] = token
+            environment["GH_HOST"] = "github.com"
+        }
+        do {
+            return try ProcessCommandRunner(idleTimeout: 20, noninteractive: true, removingEnvironment: token == nil ? [] : ["GH_DEBUG"])
+                .run(executable, arguments: arguments, currentDirectory: path.path, environment: environment)
+                .output.trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch let error as CommandError {
+            throw remoteFailure(error, secrets: [token])
+        }
     }
 }

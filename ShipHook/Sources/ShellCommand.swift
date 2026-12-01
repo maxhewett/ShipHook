@@ -8,11 +8,14 @@ struct CommandResult {
 
 enum CommandError: LocalizedError {
     case nonZeroExit(CommandResult)
+    case timedOut(TimeInterval)
 
     var errorDescription: String? {
         switch self {
         case let .nonZeroExit(result):
             return "Command failed with exit code \(result.exitCode).\n\(Self.outputSummary(result.output))"
+        case let .timedOut(seconds):
+            return "The command timed out after \(Int(seconds)) seconds without output."
         }
     }
 
@@ -93,12 +96,17 @@ struct ShellCommandRunner {
 final class CommandCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var timeout: TimeInterval?
     private var active: Process?
+    private var processGroup: pid_t?
 
     var isCancelled: Bool { lock.withLock { cancelled } }
 
     func check() throws {
-        if isCancelled { throw CancellationError() }
+        try lock.withLock {
+            if let timeout { throw CommandError.timedOut(timeout) }
+            if cancelled { throw CancellationError() }
+        }
     }
 
     func cancel() {
@@ -111,22 +119,41 @@ final class CommandCancellation: @unchecked Sendable {
     func watch(_ process: Process) {
         lock.withLock {
             active = process
+            let pid = process.processIdentifier
+            processGroup = pid > 1 && getpgid(pid) == pid ? pid : nil
             if cancelled { terminate(process) }
+        }
+    }
+
+    func expire(_ process: Process, after seconds: TimeInterval) {
+        lock.withLock {
+            guard active === process, !cancelled else { return }
+            cancelled = true
+            timeout = seconds
+            terminate(process)
         }
     }
 
     func finished(_ process: Process) {
         lock.withLock {
-            if active === process { active = nil }
+            if active === process {
+                active = nil
+                processGroup = nil
+            }
         }
     }
 
     private func terminate(_ process: Process) {
-        guard process.isRunning else { return }
-        let pid = process.processIdentifier
-        if pid > 1, getpgid(pid) == pid {
-            kill(-pid, SIGTERM)
-        } else {
+        if let processGroup {
+            kill(-processGroup, SIGTERM)
+            // A Git helper can keep the pipe open even after its parent exits.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self, weak process] in
+                guard let self, let process else { return }
+                self.lock.withLock {
+                    if self.active === process { kill(-processGroup, SIGKILL) }
+                }
+            }
+        } else if process.isRunning {
             process.terminate()
         }
     }
@@ -134,6 +161,9 @@ final class CommandCancellation: @unchecked Sendable {
 
 struct ProcessCommandRunner {
     var cancellation: CommandCancellation? = nil
+    var idleTimeout: TimeInterval? = nil
+    var noninteractive = false
+    var removingEnvironment: [String] = []
 
     func run(
         _ executable: String,
@@ -157,6 +187,7 @@ struct ProcessCommandRunner {
         environment: [String: String] = [:],
         onOutput: ((String) -> Void)?
     ) throws -> CommandResult {
+        let cancellation = cancellation ?? idleTimeout.map { _ in CommandCancellation() }
         try cancellation?.check()
         let process = Process()
         if executable.contains("/") {
@@ -167,8 +198,10 @@ struct ProcessCommandRunner {
             process.arguments = [executable] + arguments
         }
         process.currentDirectoryURL = URL(fileURLWithPath: currentDirectory)
+        if noninteractive { process.standardInput = FileHandle.nullDevice }
 
         var mergedEnvironment = ProcessInfo.processInfo.environment
+        for key in removingEnvironment { mergedEnvironment.removeValue(forKey: key) }
         environment.forEach { mergedEnvironment[$0.key] = $0.value }
         process.environment = mergedEnvironment
 
@@ -182,9 +215,16 @@ struct ProcessCommandRunner {
         try process.run()
         cancellation?.watch(process)
         defer { cancellation?.finished(process) }
+        let timer = idleTimeout.flatMap { seconds in
+            cancellation.map { cancellation in
+                CommandIdleTimer(seconds: seconds) { cancellation.expire(process, after: seconds) }
+            }
+        }
+        defer { timer?.finish() }
         while true {
             let data = handle.availableData
             guard !data.isEmpty else { break }
+            timer?.markOutput()
             outputData.append(data)
             onOutput?(String(decoding: data, as: UTF8.self))
         }
@@ -199,4 +239,20 @@ struct ProcessCommandRunner {
 
         return result
     }
+}
+
+private final class CommandIdleTimer: @unchecked Sendable {
+    private let timer: DispatchSourceTimer
+    private let seconds: TimeInterval
+
+    init(seconds: TimeInterval, onTimeout: @escaping @Sendable () -> Void) {
+        self.seconds = seconds
+        timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.setEventHandler(handler: onTimeout)
+        markOutput()
+        timer.resume()
+    }
+
+    func markOutput() { timer.schedule(deadline: .now() + seconds) }
+    func finish() { timer.cancel() }
 }

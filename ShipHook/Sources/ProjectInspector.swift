@@ -34,9 +34,13 @@ struct ProjectInspector {
     private let fileManager = FileManager.default
     private let processRunner = ProcessCommandRunner()
 
-    func releaseVersion(at root: URL, scheme: String, product: String?, configuration: String) throws -> (version: String, build: String) {
+    func releaseVersion(at root: URL, scheme: String, product: String?, configuration: String,
+                        containerPath: String? = nil) throws -> (version: String, build: String) {
         struct Target: Decodable { let buildSettings: [String: String] }
-        guard let container = findXcodeContainers(under: root).first else { throw ProjectInspectorError.noXcodeProject }
+        let configured = containerPath.map { root.appendingPathComponent($0).resolvingSymlinksInPath() }
+        let rootPath = root.resolvingSymlinksInPath().path + "/"
+        let selected = configured.flatMap { $0.path.hasPrefix(rootPath) && fileManager.fileExists(atPath: $0.path) ? $0 : nil }
+        guard let container = selected ?? findXcodeContainers(under: root).first else { throw ProjectInspectorError.noXcodeProject }
         let type = container.pathExtension == "xcworkspace" ? "-workspace" : "-project"
         let output = try XcodeTools().run(.xcodebuild, arguments: [
             type, container.path, "-scheme", scheme, "-configuration", configuration,

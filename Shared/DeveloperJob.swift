@@ -1,6 +1,6 @@
 import Foundation
 
-enum DeveloperJobAction: String, Codable, CaseIterable, Identifiable {
+enum DeveloperJobAction: String, Codable, CaseIterable, Identifiable, Sendable {
     case preview, test, workingCopy, beta, stable
 
     var id: String { rawValue }
@@ -65,11 +65,16 @@ struct DeveloperProject: Codable, Identifiable, Equatable {
     var supportsReleaseQueries: Bool? = nil
     var xcodeProject: ShipHookXcodeProject? = nil
     var xcodeSiblings: [DeveloperXcodeSibling]? = nil
+    var xcodeBuildContainer: String? = nil
+    var signedInAs: String? = nil
+    var prefersCuratedReleaseNotes: Bool? = nil
+    var customReleaseNotesPath: String? = nil
+    var usesCustomServerReleaseNotes: Bool? = nil
 
     var slug: String { "\(owner)/\(repository)" }
 }
 
-struct DeveloperReleaseBuild: Codable {
+struct DeveloperReleaseBuild: Codable, Identifiable {
     let id: String
     let version: String
     let commit: String
@@ -166,7 +171,7 @@ enum DeveloperBuildStage: String, Codable, CaseIterable {
     }
 }
 
-struct DeveloperJobRequest: Codable, Equatable {
+struct DeveloperJobRequest: Codable, Equatable, Sendable {
     var repositoryID: String
     var branch: String
     var commit: String

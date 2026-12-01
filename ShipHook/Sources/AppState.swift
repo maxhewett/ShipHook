@@ -2291,6 +2291,12 @@ final class AppState: ObservableObject {
                                        publishedBetaVersion: beta?.marketingVersion, publishedBetaBuild: beta?.buildVersion)
         }
         let xcodeGroup = repository.xcodeProjectGroup
+        let configuredNotes = (repository.releaseNotesPath?.trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { $0.isEmpty ? nil : $0 }
+        // Only expose a checkout-relative path. The server can also use a file outside the checkout.
+        let localNotes = configuredNotes.flatMap(repository.checkoutRelativePath)
+        let buildContainer = (repository.xcode?.sanitizedWorkspacePath ?? repository.xcode?.projectPath)
+            .flatMap(repository.checkoutRelativePath)
         let siblings = xcodeGroup.map { group in
             configuredApps.compactMap { app -> DeveloperXcodeSibling? in
                 guard app.id != repository.id, app.xcodeProjectGroup == group, let scheme = app.xcode?.scheme else { return nil }
@@ -2307,7 +2313,9 @@ final class AppState: ObservableObject {
             supportsPreviewBuilds: true, canRunWorkingCopy: canRunWorkingCopy, iconDataURL: iconDataURL,
             serverStatus: developerServerStatus(for: repository), xcodeScheme: repository.xcode?.scheme,
             xcodeProductName: repository.xcode?.appName, supportsServerCheck: true, pushTargets: pushTargets,
-            supportsReleaseQueries: true, xcodeProject: xcodeGroup, xcodeSiblings: siblings
+            supportsReleaseQueries: true, xcodeProject: xcodeGroup, xcodeSiblings: siblings, xcodeBuildContainer: buildContainer,
+            prefersCuratedReleaseNotes: repository.preferExistingReleaseNotesFile,
+            customReleaseNotesPath: localNotes, usesCustomServerReleaseNotes: configuredNotes != nil
         )
     }
 

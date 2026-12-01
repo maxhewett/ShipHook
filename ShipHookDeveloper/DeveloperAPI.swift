@@ -261,3 +261,21 @@ enum DeveloperCredentials {
         SecItemDelete(query(server: server) as CFDictionary)
     }
 }
+
+enum DeveloperGitHubCredentials {
+    static let revisionKey = "DeveloperGitHubCredentialRevision"
+    private static let account = "github.com:personal-access-token"
+
+    static func load() -> String? { DeveloperCredentials.load(server: account) }
+
+    static func save(_ token: String) throws {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        guard !trimmed.isEmpty, trimmed.unicodeScalars.allSatisfy(allowed.contains) else {
+            throw DeveloperJobError("Enter a GitHub personal access token.")
+        }
+        try DeveloperCredentials.save(trimmed, server: account)
+    }
+
+    static func forget() { DeveloperCredentials.forget(server: account) }
+}

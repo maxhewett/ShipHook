@@ -132,7 +132,7 @@ API token creation, token revocation, build/check/pull/reclone actions, hard res
 
 The developer API uses project-bound bearer tokens. ShipHook Developer obtains and stores a token automatically after browser sign-in. To make a manual token, use **Account & Security → ShipHook Developer** or call `POST /api/auth/tokens` as an administrator with a `repositoryID` and `scopes: ["developer-test"]`. Add `developer-publish` for beta and stable publication and `developer-archive` for archive uploads. Use HTTPS for public servers. Developer also accepts HTTP on loopback and private networks.
 
-For a local agent on a development Mac, use the [ShipHook Developer CLI](README.md#use-shiphook-developer-from-an-agent) with an opted-in project connection.
+For a local agent on a development Mac, use the [ShipHook Developer CLI and MCP guide](https://shiphook.maxhewett.com/wiki/agents/) with an opted-in project connection.
 
 The app probes guided setup at `GET /api/v1/developer/setup` and starts setup at `POST /api/v1/developer/setup/start` with an `owner`, `repository`, `branch`, and `scheme`. A dashboard administrator approves the request in the browser. The existing developer sign-in poll returns a project token when cloning, inspection, and registration finish. The project response advertises `supportsPreviewBuilds` when the server supports the `preview` job action. Preview jobs use the `developer-test` scope and return a private, ad hoc signed ZIP.
 
@@ -153,6 +153,8 @@ To sign in from the companion, call `POST /api/v1/developer/sign-in/start` to ge
 | GET | `/api/v1/developer/download?id=JOB_ID` | ZIP of the signed and notarized app from a completed private test |
 
 Send `repositoryID`, `branch`, the full Git commit SHA as `commit`, and `action` of `preview`, `test`, `beta`, or `stable`. Private build commits must be reachable from an allowed branch. Releases require the most recent source commit on the configured release branch. ShipHook walks past its generated appcast commits when resolving the source commit. The same request returns its existing job while queued or running. Terminal job states are `completed`, `skipped`, `failed`, and `cancelled`.
+
+The corresponding app actions are **Build Preview** (`preview`), **Build for Testing** (`test`), **Publish Beta** (`beta`), and **Publish Stable** (`stable`). A direct API request using a publish-scoped token can publish immediately. Local CLI and MCP release requests go through approval in the Mac app before it sends this request. **Run Working Copy** uses its own endpoint and requires ShipHook 2.0 or later on the build Mac.
 
 The optional `feedUpdates` field in developer status contains the latest announced appcast commit for each publishing branch of the GitHub repository. Treat each entry as a hint and verify it against Git before updating a checkout.
 
