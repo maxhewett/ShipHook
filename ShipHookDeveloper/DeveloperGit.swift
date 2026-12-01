@@ -476,14 +476,17 @@ enum DeveloperGit {
         )
         let fields = output.split(separator: "\0", omittingEmptySubsequences: false)
         let formatter = ISO8601DateFormatter()
-        return stride(from: 0, to: max(0, fields.count - 6), by: 7).map { index in
-            DeveloperHistoryCommit(
+        let end = max(0, fields.count - 6)
+        var commits: [DeveloperHistoryCommit] = []
+        for index in stride(from: 0, to: end, by: 7) {
+            let parents = fields[index + 4].split(separator: " ").map { String($0) }
+            let date = formatter.date(from: String(fields[index + 3]))
+            commits.append(DeveloperHistoryCommit(
                 id: String(fields[index]), title: String(fields[index + 1]), author: String(fields[index + 2]),
-                date: formatter.date(from: String(fields[index + 3])),
-                parents: fields[index + 4].split(separator: " ").map(String.init),
-                references: String(fields[index + 5]), authorEmail: String(fields[index + 6])
-            )
+                date: date, parents: parents, references: String(fields[index + 5]), authorEmail: String(fields[index + 6])
+            ))
         }
+        return commits
     }
 
     private struct GitHubCommitAuthor: Decodable {

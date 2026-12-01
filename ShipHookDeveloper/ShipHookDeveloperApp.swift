@@ -967,7 +967,7 @@ struct DeveloperView: View {
         .onChange(of: checkout?.path) { _, _ in gitResult = nil }
     }
 
-    private var workspaceWithDialogs: some View {
+    private var workspaceWithProjectDialogs: some View {
         workspaceContent
         .confirmationDialog("Forget this project?", isPresented: $showForgetProject, titleVisibility: .visible) {
             Button("Forget Project", role: .destructive, action: disconnect)
@@ -979,6 +979,18 @@ struct DeveloperView: View {
         } message: {
             Text(alert ?? "")
         }
+        .confirmationDialog(pendingRelease?.request.action.title ?? "Publish release", isPresented: Binding(get: { pendingRelease != nil }, set: { if !$0 { pendingRelease = nil } }), titleVisibility: .visible, presenting: pendingRelease) { draft in
+            Button(draft.request.action.title, role: .destructive) { enqueue(draft.request) }
+        } message: { draft in
+            Text("""
+            \(draft.request.commit.prefix(7)) · \(draft.commitTitle)
+            Build from \(draft.request.branch) and publish a \(draft.request.action.rawValue) release for \(draft.projectSlug) on GitHub\(draft.publishesSparkleFeed ? " and Sparkle" : "").
+            """)
+        }
+    }
+
+    private var workspaceWithDialogs: some View {
+        workspaceWithProjectDialogs
         .confirmationDialog("Push to GitHub?", isPresented: Binding(get: { pendingPush != nil }, set: { if !$0 { pendingPush = nil } }),
                             titleVisibility: .visible, presenting: pendingPush) { review in
             Button("Push to GitHub") {
@@ -991,14 +1003,6 @@ struct DeveloperView: View {
             Button("Inspect Waiting Commits") { pane = .history(.outgoing) }
         } message: { review in
             Text(review.message)
-        }
-        .confirmationDialog(pendingRelease?.request.action.title ?? "Publish release", isPresented: Binding(get: { pendingRelease != nil }, set: { if !$0 { pendingRelease = nil } }), titleVisibility: .visible, presenting: pendingRelease) { draft in
-            Button(draft.request.action.title, role: .destructive) { enqueue(draft.request) }
-        } message: { draft in
-            Text("""
-            \(draft.request.commit.prefix(7)) · \(draft.commitTitle)
-            Build from \(draft.request.branch) and publish a \(draft.request.action.rawValue) release for \(draft.projectSlug) on GitHub\(draft.publishesSparkleFeed ? " and Sparkle" : "").
-            """)
         }
         .sheet(item: $gitForm) { form in gitFormSheet(form) }
         .sheet(isPresented: Binding(get: { outgoingCommitEdit != nil }, set: { if !$0 { outgoingCommitEdit = nil } })) {
