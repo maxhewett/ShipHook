@@ -1,0 +1,23 @@
+<p class="lede">Configure how GitHub Releases and Sparkle deliver stable and beta updates to your users.</p>
+<h2 id="configure-sparkle">Configure the target app</h2>
+<ol>
+  <li>Add Sparkle 2 to the target app and initialise its updater, for example with <code>SPUStandardUpdaterController</code>.</li>
+  <li>Set <code>SUFeedURL</code> to the published stable appcast URL and <code>SUPublicEDKey</code> to the public half of the update-signing key available to the build Mac.</li>
+  <li>Use increasing build versions. Keep the human-facing <code>CFBundleShortVersionString</code> and the Sparkle comparison version <code>CFBundleVersion</code> consistent with the build’s release plan. Inspect the last published item before reusing an old version.</li>
+  <li>Configure GitHub Pages to serve the publishing branch’s <code>/docs</code> folder for the default layout. Supply the correct <strong>Appcast Publishing Branch</strong> where it differs from the source branch.</li>
+</ol>
+<h2 id="channels">Choose stable or beta</h2>
+<table><thead><tr><th scope="col">Channel</th><th scope="col">Default feed path</th><th scope="col">GitHub tag example</th></tr></thead><tbody><tr><th scope="row">Stable</th><td><code>docs/appcast.xml</code></td><td><code>v2.4.0</code></td></tr><tr><th scope="row">Beta</th><td><code>docs/beta/appcast.xml</code></td><td><code>v2.4.1-beta</code></td></tr></tbody></table>
+<p>To route an agent-triggered build to beta, add <code>[beta]</code>, <code>[shiphook beta]</code>, <code>[pre-release]</code> or <code>[prerelease]</code> to the triggering commit message. ShipHook Developer lets authorised users explicitly choose a channel. Configure your app’s updater to opt in to the beta feed if you offer a beta channel.</p>
+<p>Independently distributed apps in one repository use separate namespaces. A namespace such as <code>editor</code> produces <code>docs/apps/editor/appcast.xml</code> and <code>docs/apps/editor/beta/appcast.xml</code>, plus tags such as <code>editor-v2.4.0</code>. Point each app at its own feed and use the Sparkle key matching its embedded public key.</p>
+<h2 id="notes">Publish release notes and deltas</h2>
+<p>ShipHook can turn the triggering commit title and body into notes. For curated notes, enable <strong>Use existing versioned release notes file when present</strong> and commit <code>docs/release-notes/&lt;version&gt;.html</code> or the equivalent beta or namespaced path. Sparkle shows the appcast’s HTML notes. The bundled script also prepares a plain-text or Markdown body for GitHub, or accepts explicit notes via <code>--github-release-notes</code>.</p>
+<p>To enable delta updates, retain older ZIPs in the configured release-artifacts directory, keep app bundle names and signing consistent, and use a Sparkle tool that supports delta generation. ShipHook can continue with full updates when the available tool lacks delta support.</p>
+<h2 id="verify-release">Verify a release end to end</h2>
+<ol>
+  <li>Check that the GitHub release points to the intended source SHA and contains the expected archive. Verify the tag and the prerelease flag for beta.</li>
+  <li>Open the live Pages appcast. Confirm the newest item has the right version, a reachable enclosure, a Sparkle signature and the expected notes URL.</li>
+  <li>Use an older signed build of your app to check for updates from the intended feed. Verify that it installs and launches the new version.</li>
+  <li>Keep the <code>[shiphook skip]</code> marker in generated appcast commits so polling skips them.</li>
+</ol>
+<p><a href="https://sparkle-project.org/documentation/publishing/">Sparkle’s publishing reference</a></p>

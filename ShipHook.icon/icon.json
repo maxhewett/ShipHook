@@ -1,141 +1,80 @@
 {
-  "fill" : {
-    "linear-gradient" : [
-      "display-p3:0.75830,0.87305,0.95068,1.00000",
-      "display-p3:0.63037,0.59668,0.88916,1.00000"
-    ],
-    "orientation" : {
-      "start" : {
-        "x" : 0.5,
-        "y" : 0
-      },
-      "stop" : {
-        "x" : 0.5,
-        "y" : 0.7
-      }
-    }
-  },
-  "groups" : [
+  "fill-specializations" : [
     {
-      "layers" : [
-        {
-          "image-name" : "hook.png",
-          "name" : "hook",
-          "position" : {
-            "scale" : 1,
-            "translation-in-points" : [
-              -89.765625,
-              23.515625
-            ]
-          }
-        },
-        {
-          "image-name" : "rocket.png",
-          "name" : "rocket",
-          "position" : {
-            "scale" : 1,
-            "translation-in-points" : [
-              3.234375,
-              129.609375
-            ]
+      "value" : {
+        "linear-gradient" : [
+          "display-p3:0.08151,0.48267,0.95068,1.00000",
+          "display-p3:0.49121,0.22860,0.88916,1.00000"
+        ],
+        "orientation" : {
+          "start" : {
+            "x" : 0.5,
+            "y" : 0
+          },
+          "stop" : {
+            "x" : 0.5,
+            "y" : 0.7
           }
         }
-      ],
-      "shadow" : {
-        "kind" : "neutral",
-        "opacity" : 0.5
-      },
-      "translucency" : {
-        "enabled" : true,
-        "value" : 0.5
       }
     },
     {
-      "layers" : [
-        {
-          "blend-mode" : "soft-light",
-          "fill-specializations" : [
-            {
-              "value" : {
-                "linear-gradient" : [
-                  "display-p3:0.98850,0.96261,1.00000,1.00000",
-                  "display-p3:0.96417,0.96783,0.95875,0.14472"
-                ],
-                "orientation" : {
-                  "start" : {
-                    "x" : 0.5,
-                    "y" : 0
-                  },
-                  "stop" : {
-                    "x" : 0.5,
-                    "y" : 0.7
-                  }
-                }
-              }
-            },
-            {
-              "appearance" : "dark",
-              "value" : {
-                "linear-gradient" : [
-                  "display-p3:0.98850,0.96261,1.00000,1.00000",
-                  "display-p3:0.96417,0.96783,0.95875,0.00000"
-                ],
-                "orientation" : {
-                  "start" : {
-                    "x" : 0.5,
-                    "y" : 0
-                  },
-                  "stop" : {
-                    "x" : 0.5,
-                    "y" : 0.7
-                  }
-                }
-              }
-            }
-          ],
-          "image-name" : "gear2.png",
-          "name" : "gear2",
-          "opacity" : 0.4
-        },
-        {
-          "blend-mode" : "soft-light",
-          "fill" : {
-            "linear-gradient" : [
-              "display-p3:0.98850,0.96261,1.00000,1.00000",
-              "display-p3:0.96417,0.96783,0.95875,0.14472"
-            ],
-            "orientation" : {
-              "start" : {
-                "x" : 0.5,
-                "y" : 0
-              },
-              "stop" : {
-                "x" : 0.5,
-                "y" : 0.7
-              }
-            }
+      "appearance" : "dark",
+      "value" : {
+        "linear-gradient" : [
+          "display-p3:0.03776,0.26730,0.53902,1.00000",
+          "display-p3:0.26005,0.12102,0.47073,1.00000"
+        ],
+        "orientation" : {
+          "start" : {
+            "x" : 0.5,
+            "y" : 0
           },
-          "hidden" : true,
-          "image-name" : "gear 2.png",
-          "name" : "gear 2",
-          "opacity" : 0.4,
-          "position" : {
-            "scale" : 1,
-            "translation-in-points" : [
-              16.234375,
-              33.015625
-            ]
+          "stop" : {
+            "x" : 0.5,
+            "y" : 0.7
           }
         }
+      }
+    }
+  ],
+  "groups" : [
+    {
+      "layers" : [
+
       ],
       "shadow" : {
         "kind" : "neutral",
         "opacity" : 0.5
       },
-      "specular" : false,
       "translucency" : {
         "enabled" : true,
-        "value" : 0.5
+        "value" : 0.3
+      }
+    },
+    {
+      "blur-material" : null,
+      "layers" : [
+        {
+          "image-name" : "Image.png",
+          "name" : "Image",
+          "position" : {
+            "scale" : 0.7,
+            "translation-in-points" : [
+              -4.5499999999999545,
+              2.1000000000000227
+            ]
+          }
+        }
+      ],
+      "lighting" : "combined",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.5
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.3
       }
     }
   ],

@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 struct ProjectInspectionResult: Codable {
@@ -10,6 +9,7 @@ struct ProjectInspectionResult: Codable {
     var schemes: [String]
     var suggestedScheme: String?
     var releaseNotesPath: String?
+    var appProductsByScheme: [String: String]? = nil
 }
 
 enum ProjectInspectorError: LocalizedError {
@@ -27,6 +27,10 @@ enum ProjectInspectorError: LocalizedError {
 }
 
 struct ProjectInspector {
+    private static let generatedDirectories: Set<String> = [
+        "build", "derived-data", "deriveddata", "sourcepackages", "pods", "carthage", "node_modules"
+    ]
+
     private let fileManager = FileManager.default
     private let processRunner = ProcessCommandRunner()
 
@@ -37,13 +41,22 @@ struct ProjectInspector {
             throw ProjectInspectorError.pathNotFound
         }
 
-        let workspacePath = findFirstWorkspacePath(under: root)
-        let projectPath = findFirstPath(withExtension: "xcodeproj", under: root)
-        guard workspacePath != nil || projectPath != nil else {
+        let rootURL = URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath()
+        let containers = findXcodeContainers(under: rootURL)
+        guard let primary = containers.first else {
             throw ProjectInspectorError.noXcodeProject
         }
 
-        let schemes = try findSchemes(workspacePath: workspacePath, projectPath: projectPath, root: root)
+        let workspace = primary.pathExtension == "xcworkspace" ? primary : nil
+        let project = workspace == nil ? primary : companionProject(for: primary, among: containers)
+        let (availableSchemes, usesWorkspace) = try findSchemes(workspacePath: workspace?.path, projectPath: project?.path, root: root)
+        let workspacePath = usesWorkspace ? workspace?.path : nil
+        let projectPath = project?.path
+        let metadata = sharedSchemeMetadata(workspacePath: workspacePath, projectPath: projectPath)
+        let schemes = availableSchemes.filter { scheme in
+            // Xcode may generate a scheme without a shared file. Keep it available in that case.
+            metadata[scheme]?.buildableNameHasAppSuffix != false
+        }
         let remote = try? processRunner.run("git", arguments: ["remote", "get-url", "origin"], currentDirectory: root).output.trimmingCharacters(in: .whitespacesAndNewlines)
         let branch = try? processRunner.run("git", arguments: ["rev-parse", "--abbrev-ref", "HEAD"], currentDirectory: root).output.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -52,9 +65,13 @@ struct ProjectInspector {
             from: schemes,
             workspacePath: workspacePath,
             projectPath: projectPath,
-            root: root
+            root: root,
+            metadataByName: metadata
         )
         let releaseNotesPath = findReleaseNotesPath(under: root)
+        let products = metadata.filter { schemes.contains($0.key) }.compactMapValues { entry in
+            entry.buildableNameHasAppSuffix ? entry.primaryBuildableName.map { String($0.dropLast(4)) } : nil
+        }
 
         return ProjectInspectionResult(
             owner: parsedRemote?.owner,
@@ -64,47 +81,49 @@ struct ProjectInspector {
             projectPath: projectPath,
             schemes: schemes,
             suggestedScheme: suggestedScheme,
-            releaseNotesPath: releaseNotesPath
+            releaseNotesPath: releaseNotesPath,
+            appProductsByScheme: products
         )
     }
 
-    private func findSchemes(workspacePath: String?, projectPath: String?, root: String) throws -> [String] {
-        var commands: [[String]] = []
+    private func findSchemes(workspacePath: String?, projectPath: String?, root: String) throws -> (schemes: [String], usesWorkspace: Bool) {
+        var commands: [(arguments: [String], usesWorkspace: Bool)] = []
         if let workspacePath, !workspacePath.isEmpty {
-            commands.append(["-workspace", workspacePath, "-list", "-json"])
+            commands.append((["-workspace", workspacePath, "-list", "-json"], true))
         }
         if let projectPath, !projectPath.isEmpty {
-            commands.append(["-project", projectPath, "-list", "-json"])
-        }
-        guard !commands.isEmpty else {
-            return []
+            commands.append((["-project", projectPath, "-list", "-json"], false))
         }
 
+        var successfulContainer: Bool?
         var lastError: Error?
-        for arguments in commands {
+        for command in commands {
             do {
-                let output = try processRunner.run("xcodebuild", arguments: arguments, currentDirectory: root).output
+                let output = try XcodeTools().run(.xcodebuild, arguments: command.arguments, currentDirectory: root).output
                 let data = try extractJSON(from: output)
                 let decoded = try JSONDecoder().decode(XcodeListResponse.self, from: data)
+                successfulContainer = command.usesWorkspace
                 if !decoded.schemes.isEmpty {
-                    return decoded.schemes
+                    return (decoded.schemes, command.usesWorkspace)
                 }
+            } catch let error as XcodeTools.SetupError {
+                throw error
             } catch {
                 lastError = error
             }
         }
 
-        if let lastError {
-            throw lastError
-        }
-        return []
+        if let successfulContainer { return ([], successfulContainer) }
+        if let lastError { throw lastError }
+        return ([], workspacePath != nil)
     }
 
     private func suggestScheme(
         from schemes: [String],
         workspacePath: String?,
         projectPath: String?,
-        root: String
+        root: String,
+        metadataByName: [String: SchemeMetadata]
     ) -> String? {
         guard !schemes.isEmpty else {
             return nil
@@ -115,11 +134,6 @@ struct ProjectInspector {
             rootName(for: workspacePath),
             rootName(for: projectPath),
         ].compactMap(normalizeName(_:)))
-
-        let metadataByName = sharedSchemeMetadata(
-            workspacePath: workspacePath,
-            projectPath: projectPath
-        )
 
         return schemes.max { lhs, rhs in
             score(for: lhs, preferredNames: preferredNames, metadata: metadataByName[lhs])
@@ -160,16 +174,12 @@ struct ProjectInspector {
         return metadata
     }
 
-    private func parseSchemeMetadata(at path: String) -> SchemeMetadata {
-        guard let data = fileManager.contents(atPath: path),
-              let parser = XMLParser(data: data) as XMLParser? else {
-            return .empty
-        }
-
+    private func parseSchemeMetadata(at path: String) -> SchemeMetadata? {
+        guard let data = fileManager.contents(atPath: path) else { return nil }
+        let parser = XMLParser(data: data)
         let delegate = SchemeMetadataParser()
         parser.delegate = delegate
-        parser.parse()
-        return delegate.metadata
+        return parser.parse() ? delegate.metadata : nil
     }
 
     private func score(
@@ -236,42 +246,55 @@ struct ProjectInspector {
         return candidates.first(where: fileManager.fileExists(atPath:))
     }
 
-    private func findFirstWorkspacePath(under root: String) -> String? {
-        let enumerator = fileManager.enumerator(atPath: root)
-        while let next = enumerator?.nextObject() as? String {
-            if shouldSkipInspectionPath(next) {
+    func findXcodeContainers(under root: URL) -> [URL] {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        guard let enumerator = fileManager.enumerator(
+            at: root, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+        ) else { return [] }
+
+        var containers: [URL] = []
+        for case let url as URL in enumerator {
+            guard let properties = try? url.resourceValues(forKeys: keys), properties.isDirectory == true else { continue }
+            if properties.isSymbolicLink == true || Self.generatedDirectories.contains(url.lastPathComponent.lowercased()) {
+                enumerator.skipDescendants()
                 continue
             }
-            if next.contains(".xcodeproj/") {
-                continue
-            }
-            if (next as NSString).pathExtension == "xcworkspace" {
-                return "\(root)/\(next)"
+            switch url.pathExtension {
+            case "xcodeproj", "xcworkspace":
+                enumerator.skipDescendants()
+                let manifest = url.pathExtension == "xcodeproj" ? "project.pbxproj" : "contents.xcworkspacedata"
+                if fileManager.fileExists(atPath: url.appendingPathComponent(manifest).path) {
+                    containers.append(url)
+                }
+            default:
+                break
             }
         }
-        return nil
-    }
 
-    private func findFirstPath(withExtension pathExtension: String, under root: String) -> String? {
-        let enumerator = fileManager.enumerator(atPath: root)
-        while let next = enumerator?.nextObject() as? String {
-            if shouldSkipInspectionPath(next) {
-                continue
-            }
-            if (next as NSString).pathExtension == pathExtension {
-                return "\(root)/\(next)"
-            }
+        let checkoutName = normalizeName(root.lastPathComponent)
+        return containers.sorted { lhs, rhs in
+            let left = (
+                lhs.pathComponents.count,
+                lhs.pathExtension == "xcworkspace" ? 0 : 1,
+                normalizeName(lhs.lastPathComponent) == checkoutName ? 0 : 1,
+                lhs.path
+            )
+            let right = (
+                rhs.pathComponents.count,
+                rhs.pathExtension == "xcworkspace" ? 0 : 1,
+                normalizeName(rhs.lastPathComponent) == checkoutName ? 0 : 1,
+                rhs.path
+            )
+            return left < right
         }
-        return nil
     }
 
-    private func shouldSkipInspectionPath(_ relativePath: String) -> Bool {
-        let components = relativePath.split(separator: "/")
-        return components.contains(".git")
-            || components.contains(".build")
-            || components.contains("Pods")
-            || components.contains(".swiftpm")
-            || components.contains("DerivedData")
+    private func companionProject(for workspace: URL, among containers: [URL]) -> URL? {
+        let expected = workspace.deletingPathExtension().appendingPathExtension("xcodeproj")
+        let projects = containers.filter {
+            $0.pathExtension == "xcodeproj" && $0.path.hasPrefix(workspace.deletingLastPathComponent().path + "/")
+        }
+        return projects.first { $0.path == expected.path } ?? (projects.count == 1 ? projects.first : nil)
     }
 
     private func parseGitHubRemote(_ remote: String) -> (owner: String, repo: String)? {
@@ -323,7 +346,6 @@ private struct SchemeMetadata {
 
 private final class SchemeMetadataParser: NSObject, XMLParserDelegate {
     private(set) var metadata = SchemeMetadata.empty
-    private var hasCapturedPrimaryBuildActionEntry = false
     private var isInsidePrimaryBuildActionEntry = false
 
     func parser(
@@ -333,12 +355,8 @@ private final class SchemeMetadataParser: NSObject, XMLParserDelegate {
         qualifiedName qName: String?,
         attributes attributeDict: [String: String] = [:]
     ) {
-        guard !hasCapturedPrimaryBuildActionEntry else {
-            return
-        }
-
         if elementName == "BuildActionEntry" {
-            isInsidePrimaryBuildActionEntry = true
+            isInsidePrimaryBuildActionEntry = attributeDict["buildForArchiving"] == "YES"
             return
         }
 
@@ -346,9 +364,10 @@ private final class SchemeMetadataParser: NSObject, XMLParserDelegate {
             return
         }
 
-        metadata.primaryBlueprintName = attributeDict["BlueprintName"]
-        metadata.primaryBuildableName = attributeDict["BuildableName"]
-        hasCapturedPrimaryBuildActionEntry = true
+        if metadata.primaryBuildableName == nil || (!metadata.buildableNameHasAppSuffix && attributeDict["BuildableName"]?.hasSuffix(".app") == true) {
+            metadata.primaryBlueprintName = attributeDict["BlueprintName"]
+            metadata.primaryBuildableName = attributeDict["BuildableName"]
+        }
     }
 
     func parser(
@@ -374,47 +393,4 @@ private struct XcodeListResponse: Decodable {
     var schemes: [String] {
         project?.schemes ?? workspace?.schemes ?? []
     }
-}
-
-struct RepositoryIconResolver {
-    private let fileManager = FileManager.default
-
-    func resolveIcon(for repository: RepositoryConfiguration) -> NSImage {
-        if let artifactPath = repository.xcode?.artifactPath {
-            let expandedPath = (artifactPath as NSString).expandingTildeInPath
-            if fileManager.fileExists(atPath: expandedPath) {
-                return NSWorkspace.shared.icon(forFile: expandedPath)
-            }
-        }
-
-        let checkoutPath = (repository.localCheckoutPath as NSString).expandingTildeInPath
-        if fileManager.fileExists(atPath: checkoutPath) {
-            return NSWorkspace.shared.icon(forFile: checkoutPath)
-        }
-
-        if let projectPath = repository.xcode?.projectPath {
-            let expandedProjectPath = (projectPath as NSString).expandingTildeInPath
-            if fileManager.fileExists(atPath: expandedProjectPath) {
-                return NSWorkspace.shared.icon(forFile: expandedProjectPath)
-            }
-        }
-
-        if let workspacePath = repository.xcode?.workspacePath {
-            let expandedWorkspacePath = (workspacePath as NSString).expandingTildeInPath
-            if fileManager.fileExists(atPath: expandedWorkspacePath) {
-                return NSWorkspace.shared.icon(forFile: expandedWorkspacePath)
-            }
-        }
-
-        if #available(macOS 12.0, *) {
-            return NSWorkspace.shared.icon(for: .application)
-        }
-
-        if let image = NSImage(named: NSImage.applicationIconName) {
-            return image
-        }
-
-        return NSImage(size: NSSize(width: 64, height: 64))
-    }
-
 }

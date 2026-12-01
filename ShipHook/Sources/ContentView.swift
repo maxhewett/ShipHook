@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject private var appState: AppState
@@ -50,8 +51,10 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showingAddRepositoryWizard) {
-            AddRepositoryWizard { repository in
-                selectedRepositoryID = appState.addRepository(repository)
+            AddRepositoryWizard { repositories in
+                for repository in repositories {
+                    selectedRepositoryID = appState.addRepository(repository)
+                }
                 appState.saveConfiguration()
             }
             .environmentObject(appState)
@@ -119,6 +122,9 @@ struct ContentView: View {
             .buttonStyle(GlassActionButtonStyle())
         }
         .padding(18)
+        #if DEBUG && SHIPHOOK_MEDIA
+        .padding(.top, 32)
+        #endif
         .background(
             LinearGradient(
                 colors: [Color.white.opacity(0.08), Color.blue.opacity(0.03)],
@@ -154,6 +160,9 @@ struct ContentView: View {
             }
             .safeAreaInset(edge: .top, spacing: 0) {
                 stickyHeader(for: repositoryBinding)
+                    #if DEBUG && SHIPHOOK_MEDIA
+                    .padding(.top, 32)
+                    #endif
             }
             .background(
                 ZStack {
@@ -513,15 +522,19 @@ private struct AddRepositoryWizard: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
 
-    let onCreate: (RepositoryConfiguration) -> Void
+    let onCreate: ([RepositoryConfiguration]) -> Void
 
     @State private var localCheckoutPath = ""
+    @State private var inspectedCheckoutPath = ""
     @State private var fallbackOwner = ""
     @State private var fallbackRepo = ""
     @State private var fallbackBranch = "main"
     @State private var inspection: ProjectInspectionResult?
     @State private var releaseInspection: ReleaseInspection?
-    @State private var selectedScheme = ""
+    @State private var selectedSchemes: Set<String> = []
+    @State private var sourceBranches: [String: String] = [:]
+    @State private var bundleIDs: [String: String] = [:]
+    @State private var feedBranch = ""
     @State private var appcastURL = ""
     @State private var autoIncrementBuild = false
     @State private var selectedSigningIdentity = ""
@@ -530,8 +543,8 @@ private struct AddRepositoryWizard: View {
     @State private var notarizationProfile = ""
     @State private var statusMessage = "Point ShipHook at a local checkout. It will inspect the repo, detect Xcode settings, and generate build/archive/publish defaults."
     @State private var errorMessage: String?
+    @State private var xcodeSetupError: XcodeTools.SetupError?
     @State private var isInspecting = false
-    @State private var showAdvanced = false
 
     var body: some View {
         NavigationStack {
@@ -559,10 +572,10 @@ private struct AddRepositoryWizard: View {
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add Repository") {
+                    Button(selectedSchemes.count > 1 ? "Add \(selectedSchemes.count) Apps" : "Add App") {
                         addRepository()
                     }
-                    .disabled(inspection == nil || selectedScheme.isEmpty)
+                    .disabled(isInspecting || inspection == nil || selectedSchemes.isEmpty)
                 }
             }
         }
@@ -587,7 +600,25 @@ private struct AddRepositoryWizard: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Step 1: Local Checkout")
                 .font(.title3.bold())
-            labeledField("Local Checkout Path", text: $localCheckoutPath)
+            HStack(alignment: .bottom) {
+                labeledField("Local Checkout Path", text: $localCheckoutPath)
+                Button("Browse…") {
+                    if let chosen = chooseCheckoutFolder(startingAt: localCheckoutPath) {
+                        localCheckoutPath = chosen
+                        inspectCheckout()
+                    }
+                }
+            }
+            .disabled(isInspecting)
+            .onChange(of: localCheckoutPath) { _, path in
+                if inspectedCheckoutPath != path {
+                    inspection = nil
+                    selectedSchemes = []
+                    releaseInspection = nil
+                    errorMessage = nil
+                    xcodeSetupError = nil
+                }
+            }
             Text("Use an existing local clone. ShipHook will inspect this folder and infer owner/repo, branch, Xcode workspace/project, shared schemes, release notes path, archive path, artifact path, and publish command.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -613,7 +644,7 @@ private struct AddRepositoryWizard: View {
                 Text("Step 2: Inspect Project")
                     .font(.title3.bold())
                 Spacer()
-                Button(isInspecting ? "Inspecting..." : "Inspect Checkout") {
+                Button(isInspecting ? "Inspecting…" : (xcodeSetupError == nil ? "Inspect Checkout" : "Retry Inspection")) {
                     inspectCheckout()
                 }
                 .disabled(localCheckoutPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isInspecting)
@@ -626,45 +657,70 @@ private struct AddRepositoryWizard: View {
                 Text(errorMessage)
                     .foregroundStyle(.red)
             }
+            if let xcodeSetupError {
+                HStack {
+                    switch xcodeSetupError {
+                    case .missingXcode:
+                        Button("Install Xcode…", action: openXcodeInstaller)
+                            .buttonStyle(.borderedProminent)
+                    case let .firstLaunchRequired(installation):
+                        Button("Open Xcode…") {
+                            if !NSWorkspace.shared.open(installation.applicationURL) {
+                                errorMessage = "Could not open this Xcode installation."
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    case .invalidInstallation, .invalidOverride:
+                        EmptyView()
+                    }
+                    Button("Choose Xcode…", action: chooseXcode)
+                }
+            }
         }
         .glassSection()
     }
 
     private func reviewPanel(inspection: ProjectInspectionResult) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Step 3: Review Generated Setup")
+            Text("Step 3: Select Apps")
                 .font(.title3.bold())
-
-            if !inspection.schemes.isEmpty {
-                Picker("Build Scheme", selection: $selectedScheme) {
-                    ForEach(inspection.schemes, id: \.self) { scheme in
-                        Text(scheme).tag(scheme)
+            Text("Select a shared Xcode scheme for each app you want to release.")
+                .foregroundStyle(.secondary)
+            ForEach(inspection.schemes, id: \.self) { scheme in
+                Toggle(isOn: Binding(
+                    get: { selectedSchemes.contains(scheme) },
+                    set: { selected in
+                        if selected { selectedSchemes.insert(scheme) }
+                        else { selectedSchemes.remove(scheme) }
+                        refreshReleasePreview()
+                    }
+                )) {
+                    Text(scheme)
+                    if let product = inspection.appProductsByScheme?[scheme], product != scheme {
+                        Text("\(product).app").foregroundStyle(.secondary)
                     }
                 }
-                .pickerStyle(.menu)
-            }
-
-            Text("ShipHook will archive into `\(suggestedArchivePath)` and publish `\(suggestedArtifactPath)`.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            VStack(alignment: .leading, spacing: 8) {
-                summaryRow("GitHub Repo", value: "\(inspection.owner ?? fallbackOwner)/\(inspection.repo ?? fallbackRepo)")
-                summaryRow("Branch", value: inspection.branch ?? fallbackBranch)
-                summaryRow("Workspace", value: inspection.workspacePath ?? "None")
-                summaryRow("Project", value: inspection.projectPath ?? "None")
-                summaryRow("Release Notes", value: inspection.releaseNotesPath ?? "None detected")
-                summaryRow("App Name", value: selectedScheme)
-            }
-
-            DisclosureGroup("Advanced generated settings", isExpanded: $showAdvanced) {
-                VStack(alignment: .leading, spacing: 10) {
-                    summaryRow("Publish Command", value: generatedPublishCommand)
-                    Text("You can still edit these later in the advanced repository editor after the repo is added.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if selectedSchemes.contains(scheme) {
+                    HStack(alignment: .top) {
+                        labeledField("Source Branch for \(scheme)", text: Binding(
+                            get: { sourceBranches[scheme] ?? inspection.branch ?? fallbackBranch },
+                            set: { sourceBranches[scheme] = $0 }
+                        ))
+                        labeledField("Bundle ID Override (optional)", text: Binding(
+                            get: { bundleIDs[scheme] ?? "" },
+                            set: { bundleIDs[scheme] = $0 }
+                        ))
+                    }
                 }
-                .padding(.top, 8)
+            }
+            if !selectedSchemes.isEmpty {
+                Text("Leave the bundle ID blank to use the target’s Xcode setting.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if inspection.schemes.isEmpty {
+                Text("Create a shared Archive scheme in Xcode, then inspect this checkout again.")
+                    .foregroundStyle(.secondary)
             }
         }
         .glassSection()
@@ -672,19 +728,30 @@ private struct AddRepositoryWizard: View {
 
     private var releasePanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Step 4: Sparkle Versioning")
+            Text("Step 4: Sparkle Updates")
                 .font(.title3.bold())
 
-            labeledField("Appcast URL", text: $appcastURL)
-            Toggle("Auto-increment build if appcast build is not newer", isOn: $autoIncrementBuild)
+            labeledField("Appcast Publishing Branch (optional)", text: $feedBranch)
+            Text("Leave this blank to publish on each app’s source branch. Set it to the GitHub Pages branch when source branches differ.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if selectedSchemes.count > 1, let configurations = try? proposedRepositories() {
+                ForEach(configurations, id: \.releaseTagPrefix) { app in
+                    summaryRow(app.name, value: app.sparkle?.appcastURL ?? app.feedDirectory)
+                }
+                Text("Each app has its own stable and beta feed and GitHub release tags.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if selectedSchemes.count == 1 {
+                labeledField("Appcast URL", text: $appcastURL)
+            }
+            Toggle("Auto-increment build number when needed", isOn: $autoIncrementBuild)
 
             if let releaseInspection {
                 summaryRow("Project Version", value: "\(releaseInspection.projectVersion.marketingVersion) (\(releaseInspection.projectVersion.buildVersion))")
+                summaryRow("Xcode Bundle ID", value: releaseInspection.projectBundleIdentifier ?? "Not set")
                 summaryRow("Latest Appcast Item", value: releaseInspection.latestAppcastItem.map { "\($0.marketingVersion ?? "Unknown") (\($0.buildVersion))" } ?? "No appcast item found")
-                summaryRow("Suggested Next Build", value: releaseInspection.suggestedNextBuild)
-                Text("ShipHook will compare the target project's current build against the latest appcast item before archiving. If auto-increment is enabled, it will update `CURRENT_PROJECT_VERSION` in the target `.xcodeproj` when needed.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
         .glassSection()
@@ -700,83 +767,119 @@ private struct AddRepositoryWizard: View {
         )
     }
 
-    private var suggestedArchivePath: String {
-        let scheme = selectedScheme.isEmpty ? "App" : selectedScheme.replacingOccurrences(of: " ", with: "-")
-        return appState.defaultArchivePath(appName: scheme)
-    }
-
-    private var suggestedArtifactPath: String {
-        "\(suggestedArchivePath)/Products/Applications/\(selectedScheme).app"
-    }
-
-    private var generatedPublishCommand: String {
-        """
-        bash "$SHIPHOOK_BUNDLED_PUBLISH_SCRIPT" --version "$SHIPHOOK_VERSION" --artifact "$SHIPHOOK_ARTIFACT_PATH" --app-name "\(selectedScheme)" --repo-owner "$SHIPHOOK_GITHUB_OWNER" --repo-name "$SHIPHOOK_GITHUB_REPO" --channel "$SHIPHOOK_RELEASE_CHANNEL" --release-notes "$SHIPHOOK_RELEASE_NOTES_PATH" --docs-dir "$SHIPHOOK_LOCAL_CHECKOUT_PATH/docs" --releases-dir "$SHIPHOOK_LOCAL_CHECKOUT_PATH/release-artifacts" --working-dir "$SHIPHOOK_LOCAL_CHECKOUT_PATH"
-        """
-    }
-
     private func inspectCheckout() {
+        guard !isInspecting else { return }
+        let checkout = localCheckoutPath
+        inspectedCheckoutPath = checkout
         isInspecting = true
         errorMessage = nil
-        defer { isInspecting = false }
+        xcodeSetupError = nil
+        statusMessage = "Looking for Xcode schemes in this checkout."
 
-        do {
-            let result = try appState.inspectCheckout(localCheckoutPath: localCheckoutPath)
-            inspection = result
-            selectedScheme = result.suggestedScheme ?? result.schemes.first ?? ""
-            let checkoutFolderName = URL(fileURLWithPath: (localCheckoutPath as NSString).expandingTildeInPath).lastPathComponent
-            let resolvedOwner = !(result.owner ?? "").isEmpty ? result.owner! : fallbackOwner
-            let resolvedRepo = !(result.repo ?? "").isEmpty ? result.repo! : (fallbackRepo.isEmpty ? checkoutFolderName : fallbackRepo)
-            let resolvedBranch = !(result.branch ?? "").isEmpty ? result.branch! : fallbackBranch
-
-            if fallbackOwner.isEmpty { fallbackOwner = resolvedOwner }
-            if fallbackRepo.isEmpty { fallbackRepo = resolvedRepo }
-            if fallbackBranch == "main", !resolvedBranch.isEmpty { fallbackBranch = resolvedBranch }
-
-            appcastURL = appState.defaultAppcastURL(owner: resolvedOwner, repo: resolvedRepo) ?? ""
-            let previewRepository = try appState.makeRepositoryFromInspection(
-                localCheckoutPath: localCheckoutPath,
-                fallbackOwner: resolvedOwner,
-                fallbackRepo: resolvedRepo,
-                fallbackBranch: resolvedBranch,
-                selectedScheme: selectedScheme
-            )
-            releaseInspection = try appState.inspectReleaseState(for: previewRepository)
-            if appcastURL.isEmpty {
-                appcastURL = releaseInspection?.appcastURL ?? ""
+        Task {
+            defer { isInspecting = false }
+            do {
+                let result = try await appState.inspectCheckoutInBackground(localCheckoutPath: checkout)
+                inspection = result
+                selectedSchemes = Set((result.suggestedScheme ?? result.schemes.first).map { [$0] } ?? [])
+                sourceBranches = [:]
+                bundleIDs = [:]
+                if fallbackOwner.isEmpty { fallbackOwner = result.owner ?? "" }
+                if fallbackRepo.isEmpty { fallbackRepo = result.repo ?? "" }
+                refreshReleasePreview()
+                applyRecommendedSigningIdentityIfNeeded()
+                statusMessage = "Select the app schemes to build from this checkout."
+            } catch {
+                inspection = nil
+                selectedSchemes = []
+                releaseInspection = nil
+                xcodeSetupError = error as? XcodeTools.SetupError
+                errorMessage = error.localizedDescription
+                statusMessage = xcodeSetupError == nil
+                    ? "Inspection failed. Check the folder and Xcode project settings."
+                    : "Xcode setup is required."
             }
-            applyRecommendedSigningIdentityIfNeeded()
-            statusMessage = "Inspection succeeded. ShipHook found your Xcode project and generated default automation settings."
-        } catch {
-            errorMessage = error.localizedDescription
-            statusMessage = "Inspection failed. Fix the checkout path or Xcode project state, then try again."
         }
     }
 
-    private func addRepository() {
+    private func openXcodeInstaller() {
+        let store = URL(string: "macappstore://itunes.apple.com/app/id497799835")!
+        let page = URL(string: "https://apps.apple.com/app/xcode/id497799835")!
+        if NSWorkspace.shared.open(store) || NSWorkspace.shared.open(page) {
+            statusMessage = "After installing Xcode, open it to finish setup, then retry inspection."
+        } else {
+            errorMessage = "Could not open the Xcode page in the Mac App Store."
+        }
+    }
+
+    private func chooseXcode() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose an Xcode Installation"
+        panel.prompt = "Use Xcode"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.allowedContentTypes = [.applicationBundle]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let generatedRepository = try appState.makeRepositoryFromInspection(
+            try XcodeTools.setPreferredApplication(url)
+            inspectCheckout()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func refreshReleasePreview() {
+        releaseInspection = nil
+        appcastURL = ""
+        guard selectedSchemes.count == 1, let repository = (try? proposedRepositories())?.first else { return }
+        appcastURL = repository.sparkle?.appcastURL ?? ""
+        releaseInspection = try? appState.inspectReleaseState(for: repository)
+    }
+
+    private func proposedRepositories() throws -> [RepositoryConfiguration] {
+        guard let inspection else { return [] }
+        var repositories: [RepositoryConfiguration] = []
+        for scheme in inspection.schemes where selectedSchemes.contains(scheme) {
+            let repository = try appState.makeRepositoryFromInspection(
                 localCheckoutPath: localCheckoutPath,
                 fallbackOwner: fallbackOwner,
                 fallbackRepo: fallbackRepo,
                 fallbackBranch: fallbackBranch,
-                selectedScheme: selectedScheme
+                selectedScheme: scheme,
+                inspection: inspection,
+                sourceBranch: sourceBranches[scheme],
+                feedBranch: feedBranch,
+                useReleaseNamespace: selectedSchemes.count > 1,
+                alsoAdding: repositories
             )
-            var repository = generatedRepository
-            repository.sparkle = SparkleConfiguration(
-                appcastURL: appcastURL.isEmpty ? nil : appcastURL,
-                autoIncrementBuild: autoIncrementBuild,
-                skipIfVersionIsNotNewer: true,
-                deltaUpdatesEnabled: false,
-                betaIconPath: nil
-            )
-            repository.signing = SigningConfiguration(
+            repositories.append(repository)
+        }
+        return repositories
+    }
+
+    private func addRepository() {
+        do {
+            var repositories = try proposedRepositories()
+            let signing = SigningConfiguration(
                 developmentTeam: selectedDevelopmentTeam.isEmpty ? nil : selectedDevelopmentTeam,
                 codeSignIdentity: selectedSigningIdentity.isEmpty ? nil : selectedSigningIdentity,
                 codeSignStyle: codeSignStyle,
                 notarizationProfile: notarizationProfile.isEmpty ? nil : notarizationProfile
             )
-            onCreate(repository)
+            for index in repositories.indices {
+                if let scheme = repositories[index].xcode?.scheme {
+                    let bundleID = try BundleIdentifierOverride.validated(bundleIDs[scheme])
+                    repositories[index].xcode?.bundleIdentifierOverride = bundleID
+                }
+                if repositories.count == 1, !appcastURL.isEmpty {
+                    repositories[index].sparkle?.appcastURL = appcastURL
+                }
+                repositories[index].sparkle?.autoIncrementBuild = autoIncrementBuild
+                repositories[index].signing = signing
+            }
+            for repository in repositories {
+                try appState.validateReleaseDestination(repository, alsoAdding: repositories)
+            }
+            onCreate(repositories)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
@@ -1755,8 +1858,38 @@ private struct RepositoryEditor: View {
                             }
 
                             HStack(alignment: .top, spacing: 14) {
-                                labeledField("Branch", symbol: "point.topleft.down.curvedto.point.bottomright.up", text: $repository.branch)
+                                labeledField("Source Branch", symbol: "point.topleft.down.curvedto.point.bottomright.up", text: $repository.branch)
+                                labeledField("Appcast Publishing Branch", symbol: "arrow.up.right", text: optionalStringBinding($repository.feedBranch))
                             }
+                            labeledField("Release Namespace", symbol: "tag", text: Binding(
+                                get: { repository.releaseNamespace ?? "" },
+                                set: { newValue in
+                                    let oldDefault = repository.defaultFeedURL()
+                                    let rewriteDefault = repository.sparkle?.appcastURL == oldDefault || repository.sparkle?.appcastURL == nil
+                                    repository.releaseNamespace = newValue.isEmpty ? nil : newValue
+                                    if rewriteDefault {
+                                        let newDefault = repository.defaultFeedURL()
+                                        repository.sparkle?.appcastURL = newDefault
+                                    }
+                                }
+                            ))
+                            Text("Existing apps can keep their current namespace and feed. Changing it creates a different Sparkle feed and release tag prefix.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            labeledField("Additional Trusted Test Branches", symbol: "checkmark.shield", text: Binding(
+                                get: { repository.developerTestBranches.joined(separator: ", ") },
+                                set: { repository.developerTestBranches = $0.components(separatedBy: ",") }
+                            ))
+                            Text("Comma-separated branch names. Builds from these branches can run project scripts on the build Mac.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            labeledField("Bundle Identifier for Archive Imports", symbol: "archivebox", text: Binding(
+                                get: { repository.developerArchiveBundleID ?? "" },
+                                set: { repository.developerArchiveBundleID = $0.isEmpty ? nil : $0 }
+                            ))
+                            Text("Set this to let developers with archive permission submit Xcode archives for private distribution.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
 
                         HStack(spacing: 16) {
@@ -1791,7 +1924,14 @@ private struct RepositoryEditor: View {
 
                         DisclosureGroup("Paths & Optional Overrides", isExpanded: $showPaths) {
                             VStack(alignment: .leading, spacing: 14) {
-                                labeledField("Local Checkout Path", symbol: "folder", text: $repository.localCheckoutPath)
+                                HStack(alignment: .bottom) {
+                                    labeledField("Local Checkout Path", symbol: "folder", text: $repository.localCheckoutPath)
+                                    Button("Browse…") {
+                                        if let chosen = chooseCheckoutFolder(startingAt: repository.localCheckoutPath) {
+                                            repository.moveCheckout(to: chosen)
+                                        }
+                                    }
+                                }
                                 HStack(alignment: .top, spacing: 14) {
                                     labeledField("Working Directory", symbol: "terminal", text: optionalStringBinding($repository.workingDirectory))
                                     labeledField("Token Env Var", symbol: "key.horizontal", text: optionalStringBinding($repository.githubTokenEnvVar))
@@ -1850,6 +1990,7 @@ private struct RepositoryEditor: View {
                             }
                             HStack(alignment: .top, spacing: 14) {
                                 labeledField("Archive Path", symbol: "archivebox", text: xcode.archivePath)
+                                labeledField("Bundle ID Override (optional)", symbol: "app.badge", text: optionalStringBinding(xcode.bundleIdentifierOverride))
                                 labeledField("Artifact Path", symbol: "app.badge", text: xcode.artifactPath)
                             }
                         case .shell:
@@ -1954,7 +2095,12 @@ private struct RepositoryEditor: View {
             ZStack {
                 if showSparkleSettings {
                     VStack(alignment: .leading, spacing: 10) {
+                        Toggle("GitHub Releases only", isOn: Binding(
+                            get: { repository.githubOnlyReleases == true },
+                            set: { repository.githubOnlyReleases = $0 }
+                        ))
                         labeledField("Appcast URL", symbol: "link", text: appcastURLBinding)
+                            .disabled(repository.githubOnlyReleases == true)
                         VStack(alignment: .leading, spacing: 8) {
                             Label("Beta Icon Path (.icon or .icns)", systemImage: "photo.badge.plus")
                                 .font(.caption.weight(.semibold))
@@ -1977,7 +2123,7 @@ private struct RepositoryEditor: View {
                 } else {
                     VStack(alignment: .leading, spacing: 10) {
                         summaryGrid(rows: [
-                            ("Appcast", appcastURLBinding.wrappedValue, "link"),
+                            ("Appcast", repository.githubOnlyReleases == true ? "GitHub Releases only" : appcastURLBinding.wrappedValue, "link"),
                             ("Skip Older Versions", sparkle.wrappedValue.skipIfVersionIsNotNewer ? "Enabled" : "Disabled", "arrow.uturn.backward.circle"),
                             ("Auto Increment Build", sparkle.wrappedValue.autoIncrementBuild ? "Enabled" : "Disabled", "number.circle"),
                             ("Existing Release Notes", repository.preferExistingReleaseNotesFile ? "Prefer Existing File" : "Generate From Commits", "note.text"),
@@ -2049,6 +2195,7 @@ private struct RepositoryEditor: View {
                     }
                     HStack(alignment: .top, spacing: 14) {
                         labeledField("Archive Path", symbol: "archivebox", text: xcode.archivePath)
+                        labeledField("Bundle ID Override (optional)", symbol: "app.badge", text: optionalStringBinding(xcode.bundleIdentifierOverride))
                         labeledField("Artifact Path", symbol: "app.badge", text: xcode.artifactPath)
                     }
                 }
@@ -3063,40 +3210,6 @@ private func repositoryStatusSymbol(for activity: RepositoryActivity) -> String 
     }
 }
 
-extension View {
-    func glassSection() -> some View {
-        self
-            .padding(16)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(.white.opacity(0.1))
-                    .allowsHitTesting(false)
-            }
-            .shadow(color: .black.opacity(0.08), radius: 18, y: 10)
-    }
-}
-
-struct GlassActionButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.headline)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(configuration.isPressed ? AnyShapeStyle(.regularMaterial) : AnyShapeStyle(.thickMaterial))
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(.white.opacity(configuration.isPressed ? 0.26 : 0.14))
-                    .allowsHitTesting(false)
-            }
-            .shadow(color: .black.opacity(configuration.isPressed ? 0.04 : 0.1), radius: 10, y: 6)
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
-    }
-}
-
 private struct GlassSegmentedControl<Selection: Hashable>: View {
     @Binding var selection: Selection
     let options: [(Selection, String)]
@@ -3142,4 +3255,21 @@ private struct GlassSegmentedControl<Selection: Hashable>: View {
                 .allowsHitTesting(false)
         }
     }
+}
+
+@MainActor
+private func chooseCheckoutFolder(startingAt path: String) -> String? {
+    let panel = NSOpenPanel()
+    panel.title = "Choose a Local Git Checkout"
+    panel.prompt = "Choose"
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    if !path.isEmpty {
+        let expanded = (path as NSString).expandingTildeInPath
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory), isDirectory.boolValue {
+            panel.directoryURL = URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+    }
+    return panel.runModal() == .OK ? panel.url?.path : nil
 }

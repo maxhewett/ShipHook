@@ -1,9 +1,12 @@
+import AppKit
 import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var updater: AppUpdater
     @State private var launchAtLoginError: String?
+    @State private var showsWebAccounts = false
+    @State private var dashboardLocalAddress = ""
 
     var body: some View {
         TabView {
@@ -198,7 +201,7 @@ struct SettingsView: View {
                 get: { appState.configuration.webDashboardEnabled },
                 set: { appState.configuration.webDashboardEnabled = $0 }
             )) {
-                Text("Serve a local read-only dashboard over HTTP")
+                Text("Enable the web dashboard")
             }
             .toggleStyle(.switch)
 
@@ -223,6 +226,24 @@ struct SettingsView: View {
                 )
             }
 
+            HStack(alignment: .bottom, spacing: 14) {
+                settingsField(
+                    title: "Local network address (optional)",
+                    symbol: "network",
+                    text: $dashboardLocalAddress,
+                    prompt: "Private IPv4 address of this Mac"
+                )
+                .onSubmit(applyDashboardLocalAddress)
+
+                Button("Apply", action: applyDashboardLocalAddress)
+                    .disabled(dashboardLocalAddress == (appState.configuration.webDashboardLocalAddress ?? "")
+                              || (!dashboardLocalAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  && !ShipHookServerAddress.isPrivateIPv4(dashboardLocalAddress.trimmingCharacters(in: .whitespacesAndNewlines))))
+            }
+            Text("Leave blank for localhost. Enter this Mac’s private IP to test from another Mac on your network.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             Text(appState.webDashboardStatusMessage)
                 .font(.caption)
                 .foregroundStyle(appState.webDashboardURLString == nil ? Color.secondary : Color.green)
@@ -236,10 +257,24 @@ struct SettingsView: View {
                 .buttonStyle(GlassActionButtonStyle())
                 .disabled(appState.webDashboardURLString == nil)
 
+                Button {
+                    showsWebAccounts = true
+                } label: {
+                    Label("Web Accounts…", systemImage: "person.crop.circle.badge.plus")
+                }
+                .buttonStyle(GlassActionButtonStyle())
+
                 Spacer()
             }
         }
         .glassSection()
+        .onAppear { dashboardLocalAddress = appState.configuration.webDashboardLocalAddress ?? "" }
+        .onChange(of: appState.configuration.webDashboardLocalAddress) { _, address in
+            dashboardLocalAddress = address ?? ""
+        }
+        .sheet(isPresented: $showsWebAccounts) {
+            DesktopWebAccountsView().environmentObject(appState)
+        }
     }
 
     private var updatePanel: some View {
@@ -310,6 +345,13 @@ struct SettingsView: View {
         .glassSection()
     }
 
+    private func applyDashboardLocalAddress() {
+        let address = dashboardLocalAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard address.isEmpty || ShipHookServerAddress.isPrivateIPv4(address) else { return }
+        dashboardLocalAddress = address
+        appState.configuration.webDashboardLocalAddress = address.isEmpty ? nil : address
+    }
+
     private func settingsField(title: String, symbol: String, text: Binding<String>, prompt: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(title, systemImage: symbol)
@@ -378,5 +420,82 @@ struct SettingsView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct DesktopWebAccountsView: View {
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var accounts: [DesktopWebAccount] = []
+    @State private var username = ""
+    @State private var baseURL = ""
+    @State private var invite: URL?
+    @State private var inviteError: String?
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Web Accounts").font(.title2.bold())
+            if accounts.isEmpty {
+                Text("Create the first administrator to sign in to the web dashboard.")
+                    .foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(accounts) { account in
+                            HStack {
+                                Text(account.username)
+                                Spacer()
+                                Text(account.needsSetup ? "Pending setup" : "Administrator")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 140)
+            }
+
+            TextField("Username", text: $username)
+            TextField("Dashboard URL (optional)", text: $baseURL)
+            Text("Web accounts have administrator access. The invite lets the recipient set their password. Use the dashboard URL the recipient can reach.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if let invite {
+                HStack {
+                    Button(copied ? "Copied" : "Copy Invite Link") {
+                        NSPasteboard.general.clearContents()
+                        copied = NSPasteboard.general.setString(invite.absoluteString, forType: .string)
+                    }
+                    Link("Open Invite", destination: invite)
+                }
+            }
+            if let inviteError {
+                Text(inviteError).foregroundStyle(.red)
+            }
+
+            HStack {
+                Button("Create Invite") { createInvite() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Spacer()
+                Button("Done") { dismiss() }
+            }
+        }
+        .padding(24)
+        .frame(width: 470)
+        .onAppear { accounts = appState.desktopWebAccounts() }
+    }
+
+    private func createInvite() {
+        do {
+            invite = try appState.inviteDesktopWebAccount(username: username, baseURL: baseURL)
+            accounts = appState.desktopWebAccounts()
+            username = ""
+            inviteError = nil
+            copied = false
+        } catch {
+            inviteError = error.localizedDescription
+        }
     }
 }

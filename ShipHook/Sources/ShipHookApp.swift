@@ -6,27 +6,56 @@ struct ShipHookApp: App {
     @StateObject private var appState = AppState()
     @StateObject private var updater = AppUpdater()
 
+    #if DEBUG && SHIPHOOK_MEDIA
+    init() {
+        if ProcessInfo.processInfo.environment["SHIPHOOK_MEDIA_DASHBOARD_ONLY"] == "1" {
+            do {
+                try AppState().exportWebsiteDashboard()
+                exit(EXIT_SUCCESS)
+            } catch {
+                FileHandle.standardError.write(Data("Dashboard export failed: \(error)\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+        }
+        NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+    }
+    #endif
+
     var body: some Scene {
-        MenuBarExtra {
+        #if !(DEBUG && SHIPHOOK_MEDIA)
+        ShipHookMenuBar(status: appState.menuBarStatus) { _ in
             MenuBarContentView()
                 .environmentObject(appState)
                 .environmentObject(updater)
-        } label: {
-            MenuBarStatusIcon()
         }
+        #endif
 
         Window("ShipHook", id: "main") {
             ContentView()
                 .environmentObject(appState)
                 .environmentObject(updater)
+                #if DEBUG && SHIPHOOK_MEDIA
+                .preferredColorScheme(.dark)
+                .allowsHitTesting(false)
+                .task { await appState.captureWebsiteMedia() }
+                #else
                 .task {
                     BetaBranding.applyBetaApplicationIconIfNeeded()
                 }
+                #endif
         }
+        #if !(DEBUG && SHIPHOOK_MEDIA)
         .windowStyle(.hiddenTitleBar)
+        #endif
         .windowResizability(.contentSize)
         .defaultPosition(.center)
+        #if DEBUG && SHIPHOOK_MEDIA
+        .defaultSize(width: 1240, height: 800)
+        .defaultLaunchBehavior(.presented)
+        .restorationBehavior(.disabled)
+        #endif
 
+        #if !(DEBUG && SHIPHOOK_MEDIA)
         Settings {
             SettingsView()
                 .environmentObject(appState)
@@ -40,6 +69,7 @@ struct ShipHookApp: App {
                 .disabled(!updater.canCheckForUpdates)
             }
         }
+        #endif
     }
 }
 
@@ -134,50 +164,5 @@ private struct MenuBarContentView: View {
             }
         }
         .padding(12)
-    }
-}
-
-private struct MenuBarStatusIcon: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let image = MenuBarIconProvider.statusItemImage(for: colorScheme)
-        Image(nsImage: image)
-            .resizable()
-            .renderingMode(.original)
-            .interpolation(.high)
-            .frame(width: 16, height: 16)
-            .help("ShipHook")
-            .accessibilityLabel("ShipHook")
-    }
-}
-
-private enum MenuBarIconProvider {
-    private static let darkName = "shiphoookglyphwhite"
-    private static let lightName = "shiphoookglyphblack"
-
-    static func statusItemImage(for colorScheme: ColorScheme) -> NSImage {
-        let name = colorScheme == .dark ? darkName : lightName
-        if let url = Bundle.main.url(forResource: name, withExtension: "png"),
-           let image = NSImage(contentsOf: url) {
-            image.isTemplate = false
-            image.size = NSSize(width: 16, height: 16)
-            return image
-        }
-
-        if #available(macOS 12.0, *) {
-            let image = NSWorkspace.shared.icon(for: .application)
-            image.isTemplate = true
-            image.size = NSSize(width: 16, height: 16)
-            return image
-        }
-
-        if let image = NSImage(named: NSImage.applicationIconName) {
-            image.isTemplate = true
-            image.size = NSSize(width: 16, height: 16)
-            return image
-        }
-
-        return NSImage(size: NSSize(width: 16, height: 16))
     }
 }

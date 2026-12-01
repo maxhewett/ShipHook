@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en-NZ">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#111831">
+<meta name="description" content="Review Git changes and test your Mac app before pushing. ShipHook builds, signs, notarises and publishes from a shared build Mac.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="ShipHook — Build and release Mac apps as a team">
+<meta property="og:description" content="Work in Git and test local changes before pushing. Follow releases in your browser.">
+<meta property="og:url" content="https://shiphook.maxhewett.com/">
+<meta property="og:image" content="https://shiphook.maxhewett.com/assets/media/dashboard.jpg">
+<link rel="canonical" href="https://shiphook.maxhewett.com/">
+<link rel="icon" href="/assets/media/shiphook-icon.png">
+<link rel="stylesheet" href="/site.css">
+<script src="/site.js" defer></script>
+<title>ShipHook — Build and release Mac apps as a team</title>
+</head>
+<body class="landing">
+<svg class="symbol-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="symbol-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7z"/></symbol>
+  <symbol id="symbol-window" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M7 6.5h.01m3 0h.01"/></symbol>
+  <symbol id="symbol-download" viewBox="0 0 24 24"><path d="M12 3v11m-4-4 4 4 4-4M4 16v4h16v-4"/></symbol>
+  <symbol id="symbol-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+</svg>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="/"><img src="/assets/media/shiphook-icon.png" width="36" height="36" alt="">ShipHook</a>
+    <nav aria-label="Main navigation" data-section-nav>
+      <a href="#product">Apps</a>
+      <a class="workflow-link" href="#workflow">How it works</a>
+      <a href="#projects">Projects</a>
+      <a href="/wiki/">Wiki</a>
+      <a class="github-link" href="https://github.com/maxhewett/ShipHook" aria-label="ShipHook on GitHub"><img class="github-mark" src="/assets/brand/github.svg" width="18" height="18" alt=""><span>GitHub</span></a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero-surface" aria-labelledby="hero-title">
+    <img class="hero-chart" src="/assets/brand/depth-chart.svg" width="1200" height="740" alt="" decoding="async" fetchpriority="low">
+    <div class="wrap hero">
+      <div class="hero-copy">
+        <h1 id="hero-title">Build and release Mac&nbsp;apps as a team</h1>
+        <p>Work in Git, test local changes before pushing, and follow releases in your browser. ShipHook handles signing, notarisation and publishing on a shared build Mac.</p>
+        <div class="actions">
+          <a class="button" href="#product">Explore the apps <svg class="symbol" aria-hidden="true"><use href="#symbol-arrow"/></svg></a>
+          <a class="text-link" href="/wiki/build-mac/">Set up a build Mac</a>
+        </div>
+      </div>
+      <figure class="hero-art">
+        <a class="window web-window" href="/assets/media/dashboard.jpg" aria-label="Open the full-size web dashboard screenshot">
+          <img src="/assets/media/dashboard.jpg" width="1680" height="1120" alt="The ShipHook web dashboard showing a successful release and build progress for the sample project Tidal Notes" fetchpriority="high">
+          <img class="hero-badge" src="/assets/media/shiphook-icon.png" width="96" height="96" alt="">
+        </a>
+        <figcaption>
+          <a class="hero-caption" href="#web-dashboard"><svg class="symbol" aria-hidden="true"><use href="#symbol-window"/></svg>Web dashboard</a>
+          <a class="film-link" href="#walkthroughs"><svg class="symbol" aria-hidden="true"><use href="#symbol-play"/></svg>Watch the film</a>
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="product" id="product" aria-labelledby="product-title">
+    <div class="wrap">
+      <div class="section-intro" data-reveal="heading">
+        <h2 id="product-title">Your team’s release tools</h2>
+        <p>Use the dashboard in a browser or ShipHook Developer on your Mac. Both connect to the same build Mac.</p>
+      </div>
+      <div class="product-features">
+        <article class="feature" id="web-dashboard">
+          <div class="feature-copy">
+            <div class="feature-heading">
+              <span class="dashboard-icon"><svg class="symbol" aria-hidden="true"><use href="#symbol-window"/></svg></span>
+              <div><p class="feature-platform">In your browser</p><h3>Web dashboard</h3></div>
+            </div>
+            <p>See what’s building, read logs and review published releases. Administrators can also manage repositories, team access and project tokens.</p>
+            <a class="text-link" href="/wiki/dashboard/">Open the dashboard guide <svg class="symbol" aria-hidden="true"><use href="#symbol-arrow"/></svg></a>
+          </div>
+          <a class="window web-window feature-image" href="/assets/media/dashboard-builds.jpg" aria-label="Open the full-size dashboard builds and releases screenshot" data-reveal="preview">
+            <img src="/assets/media/dashboard-builds.jpg" width="1680" height="1120" loading="lazy" alt="The web dashboard’s Builds &amp; Releases view with release history for Tidal Notes">
+          </a>
+        </article>
+        <article class="feature" id="developer-app">
+          <div class="feature-copy">
+            <div class="feature-heading">
+              <img src="/assets/media/developer-icon.png" alt="" width="48" height="48" loading="lazy">
+              <div><p class="feature-platform">On your Mac</p><h3>ShipHook Developer</h3></div>
+            </div>
+            <p>Review diffs, stage changes and browse Git history. Run your working copy through the build Mac before pushing, or hand off an archive directly from Xcode.</p>
+            <a class="text-link" href="/wiki/developer/">Explore the Developer guide <svg class="symbol" aria-hidden="true"><use href="#symbol-arrow"/></svg></a>
+          </div>
+          <a class="window native-window feature-image" href="/assets/media/developer.png" aria-label="Open the full-size ShipHook Developer screenshot" data-reveal="preview">
+            <img src="/assets/media/developer.png" width="1680" height="1168" loading="lazy" alt="ShipHook Developer showing staged files, an unstaged Swift diff and the Run Working Copy toolbar">
+          </a>
+        </article>
+      </div>
+      <article class="server-role" id="build-mac">
+        <div class="server-copy">
+          <div class="feature-heading">
+            <img src="/assets/media/shiphook-icon.png" width="48" height="48" alt="" loading="lazy">
+            <div><p class="feature-platform">On the build Mac</p><h3>ShipHook Server</h3></div>
+          </div>
+          <p>Install the ShipHook macOS app on one Mac. It runs builds, hosts the dashboard, and publishes to <span class="github-inline"><img class="github-mark" src="/assets/brand/github.svg" width="16" height="16" alt="">GitHub Releases</span> and Sparkle. Signing certificates stay on this Mac.</p>
+          <div class="actions">
+            <a class="button" href="/wiki/build-mac/">Set up the server <svg class="symbol" aria-hidden="true"><use href="#symbol-arrow"/></svg></a>
+            <a class="text-link" href="https://github.com/maxhewett/ShipHook/releases/latest">Download for macOS</a>
+          </div>
+          <p class="compatibility">macOS 26 or later</p>
+        </div>
+        <a class="window native-window server-image" href="/assets/media/shiphook.png" aria-label="Open the full-size ShipHook server screenshot" data-reveal="preview">
+          <img src="/assets/media/shiphook.png" width="1680" height="1084" loading="lazy" alt="ShipHook running on the build Mac, showing a successful release for Tidal Notes">
+        </a>
+      </article>
+    </div>
+  </section>
+
+  <section class="workflow" id="workflow" aria-labelledby="workflow-title">
+    <div class="wrap">
+      <div class="section-intro">
+        <h2 id="workflow-title">From source to signed app</h2>
+        <p>Signing keys stay on the build Mac. Your team works from their own devices.</p>
+      </div>
+      <ol class="flow">
+        <li class="flow-step">
+          <div data-reveal="step">
+            <h3><img class="github-mark" src="/assets/brand/github.svg" width="21" height="21" alt="">Choose what to build</h3>
+            <p>Run local changes from ShipHook Developer or use a commit from GitHub for a test or release.</p>
+          </div>
+        </li>
+        <li class="flow-step">
+          <div data-reveal="step">
+            <h3><img src="/assets/media/shiphook-icon.png" width="25" height="25" alt="" loading="lazy">Build and sign</h3>
+            <p>ShipHook archives, signs and notarises on the build Mac.</p>
+          </div>
+        </li>
+        <li class="flow-step flow-results">
+          <div data-reveal="step">
+            <h3>Get the signed app</h3>
+            <ul>
+              <li><svg class="symbol" aria-hidden="true"><use href="#symbol-download"/></svg><span>Download a private test ZIP in ShipHook Developer.</span></li>
+              <li><img class="github-mark" src="/assets/brand/github.svg" width="18" height="18" alt=""><span>Publish a beta or stable release to GitHub Releases and Sparkle.</span></li>
+            </ul>
+          </div>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="community" id="projects" aria-labelledby="projects-title">
+    <div class="wrap">
+      <h2 class="community-heading" id="projects-title" data-reveal="heading">Projects using ShipHook</h2>
+      <ul class="project-list">
+        <li class="project-card" data-reveal>
+          <a class="project-card-link" href="https://github.com/johnwatso/SwiftBot" aria-label="SwiftBot on GitHub">
+            <img class="project-icon" src="/assets/projects/swiftbot.png" width="60" height="60" alt="" loading="lazy">
+            <div class="project-copy"><h3>SwiftBot</h3><p>A native Mac app for running and managing a Discord bot.</p></div>
+            <img class="github-mark project-repo-mark" src="/assets/brand/github.svg" width="17" height="17" alt="">
+          </a>
+          <a class="project-owner" href="https://github.com/johnwatso" aria-label="@johnwatso on GitHub">
+            <img src="/assets/projects/johnwatso-avatar.png" width="26" height="26" alt="" loading="lazy">
+            <span>@johnwatso</span>
+          </a>
+        </li>
+        <li class="project-card" data-reveal>
+          <a class="project-card-link" href="https://github.com/maxhewett/swiftTorrent" aria-label="swiftTorrent on GitHub">
+            <img class="project-icon" src="/assets/projects/swifttorrent.png" width="60" height="60" alt="" loading="lazy">
+            <div class="project-copy"><h3>swiftTorrent</h3><p>A macOS torrent client with Sonarr and Radarr integrations.</p></div>
+            <img class="github-mark project-repo-mark" src="/assets/brand/github.svg" width="17" height="17" alt="">
+          </a>
+          <a class="project-owner" href="https://github.com/maxhewett" aria-label="@maxhewett on GitHub">
+            <img src="/assets/projects/maxhewett-avatar.png" width="26" height="26" alt="" loading="lazy">
+            <span>@maxhewett</span>
+          </a>
+        </li>
+        <li class="project-card" data-reveal>
+          <a class="project-card-link" href="https://github.com/johnwatso/SwiftMiner" aria-label="SwiftMiner on GitHub">
+            <img class="project-icon" src="/assets/projects/swiftminer.png" width="60" height="60" alt="" loading="lazy">
+            <div class="project-copy"><h3>SwiftMiner</h3><p>Earns Twitch Drops in the background across multiple accounts.</p></div>
+            <img class="github-mark project-repo-mark" src="/assets/brand/github.svg" width="17" height="17" alt="">
+          </a>
+          <a class="project-owner" href="https://github.com/johnwatso" aria-label="@johnwatso on GitHub">
+            <img src="/assets/projects/johnwatso-avatar.png" width="26" height="26" alt="" loading="lazy">
+            <span>@johnwatso</span>
+          </a>
+        </li>
+        <li class="project-card" data-reveal>
+          <a class="project-card-link" href="https://github.com/johnwatso/ruru" aria-label="Ruru on GitHub">
+            <img class="project-icon" src="/assets/projects/ruru.png" width="60" height="60" alt="" loading="lazy">
+            <div class="project-copy"><h3>Ruru</h3><p>Coordinates which server can act for SwiftBot and other services, including during failover.</p></div>
+            <img class="github-mark project-repo-mark" src="/assets/brand/github.svg" width="17" height="17" alt="">
+          </a>
+          <a class="project-owner" href="https://github.com/johnwatso" aria-label="@johnwatso on GitHub">
+            <img src="/assets/projects/johnwatso-avatar.png" width="26" height="26" alt="" loading="lazy">
+            <span>@johnwatso</span>
+          </a>
+        </li>
+        <li class="project-card" data-reveal>
+          <a class="project-card-link" href="https://github.com/johnwatso/Squirrel" aria-label="Squirrel on GitHub">
+            <img class="project-icon" src="/assets/projects/squirrel.png" width="60" height="60" alt="" loading="lazy">
+            <div class="project-copy"><h3>Squirrel</h3><p>Reads a UPS over the network so your Mac can use its built-in power and shutdown settings.</p></div>
+            <img class="github-mark project-repo-mark" src="/assets/brand/github.svg" width="17" height="17" alt="">
+          </a>
+          <a class="project-owner" href="https://github.com/johnwatso" aria-label="@johnwatso on GitHub">
+            <img src="/assets/projects/johnwatso-avatar.png" width="26" height="26" alt="" loading="lazy">
+            <span>@johnwatso</span>
+          </a>
+        </li>
+        <li class="project-card" data-reveal>
+          <a class="project-card-link" href="https://github.com/maxhewett/AirPrint-Relay" aria-label="AirPrint Relay on GitHub">
+            <img class="project-icon" src="/assets/projects/airprint.png" width="60" height="60" alt="" loading="lazy">
+            <div class="project-copy"><h3>AirPrint Relay</h3><p>Shares existing print queues with iPhone and iPad users over AirPrint.</p></div>
+            <img class="github-mark project-repo-mark" src="/assets/brand/github.svg" width="17" height="17" alt="">
+          </a>
+          <a class="project-owner" href="https://github.com/maxhewett" aria-label="@maxhewett on GitHub">
+            <img src="/assets/projects/maxhewett-avatar.png" width="26" height="26" alt="" loading="lazy">
+            <span>@maxhewett</span>
+          </a>
+        </li>
+        <li class="project-card" data-reveal>
+          <a class="project-card-link" href="https://github.com/johnwatso/Otter" aria-label="Otter on GitHub">
+            <img class="project-icon" src="/assets/projects/otter.png" width="60" height="60" alt="" loading="lazy">
+            <div class="project-copy"><h3>Otter</h3><p>Keeps network drives connected and remounts them from the Mac menu bar.</p></div>
+            <img class="github-mark project-repo-mark" src="/assets/brand/github.svg" width="17" height="17" alt="">
+          </a>
+          <a class="project-owner" href="https://github.com/johnwatso" aria-label="@johnwatso on GitHub">
+            <img src="/assets/projects/johnwatso-avatar.png" width="26" height="26" alt="" loading="lazy">
+            <span>@johnwatso</span>
+          </a>
+        </li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="walkthroughs" id="walkthroughs" aria-labelledby="film-title">
+    <div class="wrap film-layout">
+      <div class="film-intro" data-reveal="heading">
+        <h2 id="film-title">ShipHook in action</h2>
+        <p>Review a diff, run a signed build before you push, and follow the release in your browser.</p>
+      </div>
+      <figure class="film">
+        <video id="film-player" controls playsinline preload="none" poster="/assets/media/overview.jpg" aria-label="ShipHook product film">
+          <source src="/assets/media/overview.mp4" type="video/mp4">
+          <track kind="captions" label="English" srclang="en" src="/assets/media/overview.vtt">
+          <a href="/assets/media/overview.mp4">Download the ShipHook product film</a>
+        </video>
+        <details><summary>Transcript</summary><!-- film transcript --></details>
+      </figure>
+      <nav class="film-chapters" aria-label="Product film chapters"><ul><!-- film chapters --></ul></nav>
+    </div>
+  </section>
+
+  <section class="setup" id="setup" aria-labelledby="setup-title">
+    <div class="wrap setup-layout">
+      <div class="setup-intro" data-reveal="heading">
+        <h2 id="setup-title">Set up ShipHook</h2>
+        <p>Follow the wiki from your first build on a shared Mac to giving your team access.</p>
+        <a class="button" href="/wiki/">Open the wiki <svg class="symbol" aria-hidden="true"><use href="#symbol-arrow"/></svg></a>
+      </div>
+      <nav class="setup-guides" aria-label="Recommended setup guides">
+        <ol>
+          <li>
+            <a href="/wiki/build-mac/">
+              <strong>Set up the build Mac</strong>
+              <span>Install Xcode, connect a repository and run a build.</span>
+              <svg class="symbol" aria-hidden="true"><use href="#symbol-arrow"/></svg>
+            </a>
+          </li>
+          <li>
+            <a href="/wiki/dashboard/">
+              <strong>Enable the web dashboard</strong>
+              <span>Invite administrators and create project tokens.</span>
+              <svg class="symbol" aria-hidden="true"><use href="#symbol-arrow"/></svg>
+            </a>
+          </li>
+          <li>
+            <a href="/wiki/developer/">
+              <strong>Connect ShipHook Developer</strong>
+              <span>Link a checkout, review your changes and run a signed build.</span>
+              <svg class="symbol" aria-hidden="true"><use href="#symbol-arrow"/></svg>
+            </a>
+          </li>
+        </ol>
+      </nav>
+    </div>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-row">
+    <a class="brand" href="/"><img src="/assets/media/shiphook-icon.png" width="30" height="30" alt="">ShipHook</a>
+    <nav aria-label="Footer navigation">
+      <a href="/wiki/">Wiki</a>
+      <a class="github-link" href="https://github.com/maxhewett/ShipHook/issues"><img class="github-mark" src="/assets/brand/github.svg" width="16" height="16" alt="">Issues</a>
+      <a class="github-link" href="https://github.com/maxhewett/ShipHook/releases"><img class="github-mark" src="/assets/brand/github.svg" width="16" height="16" alt="">Releases</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>

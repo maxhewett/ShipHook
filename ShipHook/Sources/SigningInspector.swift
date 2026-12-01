@@ -82,6 +82,7 @@ enum SigningPreflightError: LocalizedError {
 
 final class SigningInspector {
     private let shell = ShellCommandRunner()
+    private let processRunner = ProcessCommandRunner()
 
     func inspectAvailableIdentities() throws -> SigningInspectionResult {
         let result = try shell.run(
@@ -170,11 +171,7 @@ final class SigningInspector {
         }
 
         do {
-            _ = try shell.run(
-                "codesign --verify --deep --strict --verbose=2 '\(appPath)'",
-                currentDirectory: "/",
-                environment: [:]
-            )
+            _ = try processRunner.run("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", "--verbose=2", appPath], currentDirectory: "/")
         } catch {
             throw SigningPreflightError.codesignVerificationFailed(appPath)
         }
@@ -289,11 +286,7 @@ final class SigningInspector {
     }
 
     private func signatureDetails(for path: String) throws -> CodeSignatureDetails {
-        let output = try shell.run(
-            "codesign -dv --verbose=4 '\(path)' 2>&1",
-            currentDirectory: "/",
-            environment: [:]
-        ).output
+        let output = try processRunner.run("/usr/bin/codesign", arguments: ["-dv", "--verbose=4", path], currentDirectory: "/").output
 
         let authorityLines = output
             .split(separator: "\n")

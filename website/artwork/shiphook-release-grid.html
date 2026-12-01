@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en-NZ">
+<head>
+<meta charset="utf-8">
+<title>ShipHook 2.0 and ShipHook Developer 1.0</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { width: 1600px; height: 900px; margin: 0; overflow: hidden; }
+  body { background: #0b122a; color: #142346; font-family: "Avenir Next", -apple-system, sans-serif; }
+  h1, h2, p, figure { margin: 0; }
+  img { display: block; }
+  .board {
+    display: grid;
+    width: 100%;
+    height: 100%;
+    padding: 24px;
+    gap: 12px;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-template-rows: 321px 279px 228px;
+  }
+  .tile {
+    position: relative;
+    min-width: 0;
+    overflow: hidden;
+    isolation: isolate;
+    border-radius: 25px;
+    padding: 21px 25px;
+    background: #e8effd;
+  }
+  .tile h2 { font-size: 34px; line-height: 1.03; font-weight: 700; letter-spacing: -.045em; }
+  .tile p { margin-top: 6px; font-size: 17px; line-height: 1.3; font-weight: 500; }
+  .shot {
+    position: absolute;
+    inset: 110px 25px 0;
+    overflow: hidden;
+    border-radius: 16px 16px 0 0;
+    background: #fff;
+    box-shadow: 0 6px 20px #13285d33;
+  }
+  .shot img { width: 100%; }
+  .git { grid-area: 1 / 1 / 2 / 6; background: #e8efff; }
+  .git .shot img { width: 122%; margin-left: -8%; }
+  .run {
+    grid-area: 1 / 6 / 2 / 9;
+    background: linear-gradient(139deg, #3a3ca8, #313185 61%, #252d68);
+    color: #fafbff;
+  }
+  .run h2 { font-size: 39px; max-width: 8ch; }
+  .run p { color: #e6e9ff; max-width: 28ch; }
+  .keys { display: flex; gap: 9px; margin: 16px 0 14px; }
+  .keys kbd {
+    display: grid;
+    place-items: center;
+    width: 61px;
+    height: 58px;
+    border: 1px solid #b7c5ff94;
+    border-radius: 13px;
+    background: #d1d9ff25;
+    box-shadow: 0 4px 0 #17164f88;
+    color: #fff;
+    font: 600 32px/1 "Avenir Next", sans-serif;
+  }
+  .dashboard { grid-area: 1 / 9 / 2 / 13; background: #dceafb; }
+  .dashboard .shot img { width: 114%; margin-left: -5%; }
+  .xcode { grid-area: 2 / 1 / 3 / 5; background: #f1f4ff; }
+  .xcode .shot img { width: 138%; margin: -24% 0 0 -29%; }
+  .release {
+    grid-area: 2 / 5 / 3 / 10;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    background: radial-gradient(ellipse at 85% 10%, #3d76c3, #243d89 44%, #111d4d 86%);
+    color: #f7f9ff;
+    padding-inline: 33px;
+    border: 1px solid #9dbdff40;
+  }
+  .release::before {
+    content: "";
+    z-index: -1;
+    position: absolute;
+    inset: 0;
+    background: url("../public/assets/brand/depth-chart.svg") right 44% / 115% auto no-repeat;
+    opacity: .44;
+    mask-image: linear-gradient(115deg, transparent 18%, #000 77%);
+  }
+  .app-icons { display: flex; gap: 6px; margin: 0 0 6px -5px; }
+  .app-icons img { width: 70px; height: 70px; filter: drop-shadow(0 4px 6px #03081770); }
+  .release h1 { font-size: 66px; line-height: 1.02; letter-spacing: -.065em; font-weight: 700; }
+  .release p { font-size: 28px; font-weight: 600; letter-spacing: -.025em; color: #dce9ff; }
+  .signing { grid-area: 2 / 10 / 3 / 13; background: #16234a; color: #f6f8ff; }
+  .signing h2 { max-width: 12ch; }
+  .signing p { color: #d3e0fc; }
+  .sign-flow { display: grid; align-content: center; gap: 7px; margin: 14px 0 9px; }
+  .sign-flow span {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .sign-flow span::before {
+    content: "✓";
+    display: grid;
+    place-items: center;
+    width: 21px;
+    height: 21px;
+    border: 1px solid #a1bcff8a;
+    border-radius: 50%;
+    color: #c9deff;
+    font-size: 13px;
+  }
+  .browser { grid-area: 3 / 1 / 4 / 4; background: #dbe6fb; }
+  .private { grid-area: 3 / 4 / 4 / 7; background: #e7e4fc; }
+  .publishing { grid-area: 3 / 7 / 4 / 10; background: #152d65; color: #f6f8ff; }
+  .publishing p { color: #d3e0fc; }
+  .multi { grid-area: 3 / 10 / 4 / 13; background: #dfe9fd; }
+  .compact { display: flex; flex-direction: column; gap: 15px; }
+  .compact .visual { display: flex; align-items: center; justify-content: flex-start; min-height: 89px; }
+  .compact h2 { font-size: 32px; }
+  .compact > div:last-child { margin-top: auto; }
+  .approval {
+    display: grid;
+    width: 100%;
+    max-width: 266px;
+    padding: 12px 14px;
+    gap: 7px;
+    background: #f6f9ff;
+    border: 1px solid #9eb4dc;
+    border-radius: 13px;
+    box-shadow: 0 7px 14px #39598825;
+    font-size: 15px;
+    font-weight: 650;
+  }
+  .approval small { color: #3d5891; font-size: 13px; }
+  .approval strong { display: block; font-size: 15px; color: #14284f; }
+  .approval b { color: #2f56a1; }
+  .zip {
+    display: grid;
+    place-items: center;
+    width: 75px;
+    height: 83px;
+    border: 1px solid #a3a0d4;
+    border-radius: 16px;
+    background: #f7f6ff;
+    color: #3a3285;
+    box-shadow: 0 7px 14px #33298d19;
+    font-size: 27px;
+    font-weight: 700;
+    letter-spacing: -.04em;
+  }
+  .private .visual { gap: 15px; color: #463982; font-size: 18px; font-weight: 650; }
+  .targets { flex-wrap: wrap; gap: 6px; }
+  .targets span {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    color: #f0f5ff;
+    padding: 8px 10px;
+    border: 1px solid #8faeff72;
+    border-radius: 9px;
+    background: #a9c4ff1e;
+    font-size: 14px;
+    font-weight: 650;
+  }
+  .targets img { width: 16px; height: 16px; filter: invert(1); }
+  .multi .visual { gap: 12px; }
+  .multi .repo {
+    display: grid;
+    place-items: center;
+    width: 65px;
+    height: 61px;
+    border-radius: 13px;
+    border: 1px solid #9dafe0;
+    background: #f8faff;
+    font: 650 14px "Avenir Next", sans-serif;
+  }
+  .multi .apps { display: grid; gap: 5px; }
+  .multi .apps span {
+    padding: 4px 11px;
+    border-radius: 7px;
+    background: #c4d5fc;
+    color: #223b75;
+    font-size: 13px;
+    font-weight: 700;
+  }
+</style>
+</head>
+<body>
+<main class="board" aria-label="ShipHook 2.0 and ShipHook Developer 1.0 feature overview">
+  <section class="tile git">
+    <h2>Git, built in</h2>
+    <p>Review diffs, stage hunks, and browse commit history.</p>
+    <figure class="shot"><img src="../public/assets/media/developer.png" alt="ShipHook Developer Working Copy view"></figure>
+  </section>
+  <section class="tile run">
+    <h2>Run before you push</h2>
+    <div class="keys" aria-label="Command R"><kbd>⌘</kbd><kbd>R</kbd></div>
+    <p>Build and launch your local changes using the shared build Mac.</p>
+  </section>
+  <section class="tile dashboard">
+    <h2>Redesigned web UI</h2>
+    <p>Build status and release history in your browser.</p>
+    <figure class="shot"><img src="../public/assets/media/dashboard-light.jpg" alt="Updated ShipHook web dashboard in light mode"></figure>
+  </section>
+  <section class="tile xcode">
+    <h2>Xcode Archive handoff</h2>
+    <p>Open archives directly in ShipHook Developer.</p>
+    <figure class="shot"><img src="../public/assets/media/developer-xcode.png" alt="ShipHook Developer Xcode Integration controls"></figure>
+  </section>
+  <section class="tile release">
+    <div class="app-icons">
+      <img src="../public/assets/media/shiphook-icon.png" alt="">
+      <img src="../public/assets/media/developer-icon.png" alt="">
+    </div>
+    <h1>ShipHook 2.0</h1>
+    <p>ShipHook Developer 1.0</p>
+  </section>
+  <section class="tile signing">
+    <h2>Shared build Mac</h2>
+    <div class="sign-flow"><span>Archive with Xcode</span><span>Sign with Developer ID</span><span>Notarise with Apple</span></div>
+    <p>Signing keys stay on the build Mac.</p>
+  </section>
+  <section class="tile compact browser">
+    <div class="visual">
+      <div class="approval" aria-hidden="true">
+        <small>ShipHook Developer</small>
+        <strong>Tidal Notes</strong>
+        <b>✓ Project approved</b>
+      </div>
+    </div>
+    <div><h2>Browser sign-in</h2><p>Approve access per project.</p></div>
+  </section>
+  <section class="tile compact private">
+    <div class="visual"><span class="zip">ZIP</span><span>Ad hoc<br>signed</span></div>
+    <div><h2>Private previews</h2><p>Test a pushed commit while you set up distribution signing.</p></div>
+  </section>
+  <section class="tile compact publishing">
+    <div class="visual targets">
+      <span><img src="../public/assets/brand/github.svg" alt="">GitHub Releases</span>
+      <span>Sparkle</span>
+    </div>
+    <div><h2>Beta and stable</h2><p>Publish releases and updates from the build Mac.</p></div>
+  </section>
+  <section class="tile compact multi">
+    <div class="visual" aria-hidden="true"><div class="repo">1 repo</div><span>→</span><div class="apps"><span>Notes</span><span>Capture</span></div></div>
+    <div><h2>Multiple apps per repo</h2><p>Separate schemes, feeds, and tags.</p></div>
+  </section>
+</main>
+</body>
+</html>

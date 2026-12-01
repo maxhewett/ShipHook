@@ -6,20 +6,27 @@ import SwiftUI
 
 @MainActor
 final class AppState: ObservableObject {
+    let menuBarStatus = MenuBarStatus(style: .shipHook)
+
     @Published var configuration: AppConfiguration = .default {
         didSet {
             refreshDirtyState()
+            #if !(DEBUG && SHIPHOOK_MEDIA)
             refreshNotarizationProfiles()
             if oldValue.pollIntervalSeconds != configuration.pollIntervalSeconds {
                 startPollingLoop()
             }
             if oldValue.webDashboardEnabled != configuration.webDashboardEnabled
-                || oldValue.webDashboardPort != configuration.webDashboardPort {
+                || oldValue.webDashboardPort != configuration.webDashboardPort
+                || oldValue.webDashboardLocalAddress != configuration.webDashboardLocalAddress {
                 applyWebDashboardConfiguration()
             }
+            #endif
         }
     }
-    @Published private(set) var repoStates: [String: RepositoryRuntimeState] = [:]
+    @Published private(set) var repoStates: [String: RepositoryRuntimeState] = [:] {
+        didSet { updateMenuBarActivity() }
+    }
     @Published private(set) var configPath: String = ""
     @Published private(set) var lastGlobalError: String?
     @Published private(set) var availableSigningIdentities: [SigningIdentity] = []
@@ -46,6 +53,11 @@ final class AppState: ObservableObject {
     private let buildHistoryStore = BuildHistoryStore()
     private let githubAPI = GitHubAPI()
     private let pipelineRunner = PipelineRunner()
+    private lazy var developerJobs = DeveloperJobStore()
+    private var activeWorkingCopyCancellation: CommandCancellation?
+    private var activeDeveloperJob: DeveloperJob? {
+        didSet { updateMenuBarActivity() }
+    }
     private let projectInspector = ProjectInspector()
     private let releasePlanner = ReleasePlanner()
     private let signingInspector = SigningInspector()
@@ -60,7 +72,9 @@ final class AppState: ObservableObject {
     private var inFlightBuilds: Set<String> = []
     private var queuedBuilds: [String: (repository: RepositoryConfiguration, snapshot: GitHubBranchSnapshot)] = [:]
     private var queuedBuildOrder: [String] = []
-    private var activeBuildRepositoryID: String?
+    private var activeBuildRepositoryID: String? {
+        didSet { updateMenuBarActivity() }
+    }
     private var buildVersionsInFlight: [String: AppVersion] = [:]
     private var logBuffers: [String: String] = [:]
     private var logFlushTasks: [String: Task<Void, Never>] = [:]
@@ -92,10 +106,21 @@ final class AppState: ObservableObject {
                     ),
                     inspectionPreview: nil
                 )
+        },
+        developerHandler: { [weak self] command in
+            guard let self else { throw DeveloperJobError("The build Mac is unavailable.") }
+            return try self.handleDeveloperCommand(command)
+        },
+        projectSetupHandler: { [weak self] setup, identity, profile, sparkle in
+            guard let self else { throw DeveloperJobError("The build Mac is unavailable.") }
+            return try await self.registerDeveloperProject(setup, identity: identity, profile: profile, sparkle: sparkle)
         }
     )
 
     init() {
+        #if DEBUG && SHIPHOOK_MEDIA
+        loadMediaFixture()
+        #else
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
@@ -113,13 +138,130 @@ final class AppState: ObservableObject {
         refreshPublishedVersions()
         applyWebDashboardConfiguration()
         startPollingLoop()
+        #endif
     }
+
+    #if DEBUG && SHIPHOOK_MEDIA
+    private func loadMediaFixture() {
+        let projects = [
+            ("Tidal Notes", "tidal-notes", "2.4.0", "8f3c2a1", "Polish Quick Capture and keyboard navigation"),
+            ("Fieldwork", "fieldwork", "1.8.2", "63a50bd", "Improve offline project sync"),
+            ("Relay Studio", "relay-studio", "3.1.0", "e2179f4", "Add per-device export presets"),
+            ("Papertrail", "papertrail", "1.2.1", "5c9a422", "Improve document search")
+        ]
+        let now = Date()
+        let repositories = projects.enumerated().map { index, project in
+            let (name, id, version, sha, summary) = project
+            let checkout = "~/Builds/\(id)"
+            let xcode = XcodeBuildConfiguration(
+                projectPath: "\(checkout)/\(name).xcodeproj", workspacePath: nil,
+                scheme: name, appName: name, configuration: "Release",
+                archivePath: "\(checkout)/.shiphook/\(name).xcarchive",
+                artifactPath: "\(checkout)/.shiphook/\(name).zip"
+            )
+            var sparkle = SparkleConfiguration.default
+            sparkle.appcastURL = "https://updates.example.com/\(id)/appcast.xml"
+            sparkle.autoIncrementBuild = true
+            var repo = RepositoryConfiguration(
+                id: id, name: name, isEnabled: index < 3, releaseMode: index == 1 ? .manual : .automated,
+                owner: "northstar-labs", repo: id, branch: "main", localCheckoutPath: checkout, workingDirectory: nil,
+                buildOnFirstSeen: false, buildMode: .xcodeArchive, xcode: xcode, shell: nil,
+                publishCommand: #"bash "$SHIPHOOK_BUNDLED_PUBLISH_SCRIPT""#,
+                releaseNotesPath: nil, preferExistingReleaseNotesFile: true, githubTokenEnvVar: nil,
+                environment: [:], versionStrategy: .shortSHA, sparkle: sparkle, notifications: nil,
+                signing: SigningConfiguration(developmentTeam: "NORTHSTAR1",
+                    codeSignIdentity: "Developer ID Application: Northstar Labs", codeSignStyle: .manual,
+                    notarizationProfile: "northstar-notary")
+            )
+            repo.developerTestBranches = ["develop"]
+            repo.developerArchiveBundleID = "com.example.\(id)"
+            let builtAt = now.addingTimeInterval(-3_600 * Double(index + 1))
+            let commit = sha + String(repeating: "0", count: 33)
+            var state = RepositoryRuntimeState.initial(id: id)
+            state.lastSeenSHA = commit
+            state.lastBuiltSHA = commit
+            state.lastCheckDate = now.addingTimeInterval(-60)
+            state.lastSuccessDate = builtAt
+            state.activity = .succeeded
+            state.summary = "Published \(version) to Stable"
+            state.releaseChannel = .stable
+            state.lastCommitAuthorLogin = "maya"
+            state.stageMessages = ["Checked out main", "Archived \(name)", "Notarization accepted", "Published v\(version)"]
+            state.lastLog = """
+            [git] Checked out main at \(sha)
+            [archive] Archived \(name) \(version)
+            [sign] Developer ID Application · Northstar Labs
+            [notary] Accepted · stapled ticket
+            [release] Published v\(version) to GitHub Releases
+            [sparkle] Updated the stable appcast
+            """
+            repoStates[id] = state
+            latestPublishedVersions[id] = AppcastVersion(marketingVersion: version, buildVersion: version.replacingOccurrences(of: ".", with: ""))
+            let record = BuildRecord(id: id, repositoryID: id, repositoryName: name, version: version, sha: commit,
+                builtAt: builtAt, releaseChannel: .stable, authorLogin: "maya", summary: summary)
+            buildHistory.append(record)
+            latestBuildByRepository[id] = record
+            buildHistoryByRepository[id] = [record]
+            releasesByRepository[id] = [
+                GitHubReleaseSummary(id: index, tagName: "v\(version)", name: "\(name) \(version)",
+                    body: summary, isPrerelease: false, publishedAt: builtAt, htmlURL: nil,
+                    author: .init(login: "maya", avatarURL: nil, profileURL: nil))
+            ]
+            return repo
+        }
+        var fixture = AppConfiguration.default
+        fixture.repositories = repositories
+        fixture.webDashboardEnabled = true
+        lastSavedConfiguration = fixture
+        configuration = fixture
+        configPath = "~/Library/Application Support/ShipHook/config.json"
+        webDashboardURLString = "http://localhost:8787"
+        webDashboardStatusMessage = "Local web dashboard is available at http://localhost:8787"
+        launchAtLoginStatusMessage = "ShipHook starts when you log in."
+        launchesAtLogin = true
+        availableNotarizationProfiles = ["northstar-notary"]
+    }
+
+    func exportWebsiteDashboard() throws {
+        try WebDashboardServer.exportMediaFixture(makeWebDashboardSnapshot(), to: MediaCapture.output)
+    }
+
+    func captureWebsiteMedia() async {
+        await MediaCapture.finish {
+            try await MediaCapture.settle()
+            try MediaCapture.screenshot("shiphook")
+            try exportWebsiteDashboard()
+            let id = configuration.repositories[0].id
+            let original = repoStates[id]
+            repoStates[id]?.activity = .building
+            repoStates[id]?.buildStartedAt = Date()
+            repoStates[id]?.buildPhase = .notarizing
+            repoStates[id]?.summary = "Notarizing Tidal Notes 2.4.1"
+            repoStates[id]?.stageMessages = ["Checked out main", "Archived Tidal Notes", "Signed with Developer ID"]
+            try await MediaCapture.settle()
+            try MediaCapture.screenshot("shiphook-running")
+            repoStates[id] = original
+        }
+    }
+    #endif
 
     deinit {
         if let terminationObserver {
             NotificationCenter.default.removeObserver(terminationObserver)
         }
         pollingTask?.cancel()
+    }
+
+    private func updateMenuBarActivity() {
+        let building = activeBuildRepositoryID != nil || activeDeveloperJob != nil
+            || repoStates.values.contains { $0.activity == .building && $0.buildPhase != .queued }
+        if building {
+            menuBarStatus.setActivity("Build in progress")
+        } else if repoStates.values.contains(where: { $0.activity == .polling }) {
+            menuBarStatus.setActivity("Checking repositories")
+        } else {
+            menuBarStatus.setActivity(nil)
+        }
     }
 
     func loadConfiguration() {
@@ -149,6 +291,9 @@ final class AppState: ObservableObject {
     func saveConfiguration() {
         do {
             normalizeConfiguration()
+            for repository in configuration.repositories where !repository.owner.isEmpty && !repository.repo.isEmpty {
+                try validateReleaseDestination(repository)
+            }
             try persistGlobalGitHubTokenIfNeeded()
             configuration.repositories = configuration.repositories.map { repository in
                 var repository = repository
@@ -229,20 +374,26 @@ final class AppState: ObservableObject {
         fallbackOwner: String,
         fallbackRepo: String,
         fallbackBranch: String,
-        selectedScheme: String?
+        selectedScheme: String?,
+        inspection cachedInspection: ProjectInspectionResult? = nil,
+        sourceBranch: String? = nil,
+        feedBranch: String? = nil,
+        useReleaseNamespace: Bool = false,
+        alsoAdding: [RepositoryConfiguration] = []
     ) throws -> RepositoryConfiguration {
-        let inspection = try inspectCheckout(localCheckoutPath: localCheckoutPath)
+        let inspection = try cachedInspection ?? inspectCheckout(localCheckoutPath: localCheckoutPath)
         let scheme = selectedScheme ?? inspection.suggestedScheme ?? ""
         let owner = !(inspection.owner ?? "").isEmpty ? inspection.owner! : fallbackOwner
         let checkoutFolderName = URL(fileURLWithPath: (localCheckoutPath as NSString).expandingTildeInPath).lastPathComponent
         let repo = !(inspection.repo ?? "").isEmpty ? inspection.repo! : (fallbackRepo.isEmpty ? checkoutFolderName : fallbackRepo)
-        let branch = !(inspection.branch ?? "").isEmpty ? inspection.branch! : fallbackBranch
-        let safeName = (scheme.isEmpty ? repo : scheme).replacingOccurrences(of: " ", with: "-")
+        let detectedBranch = inspection.branch.flatMap { $0.isEmpty || $0 == "HEAD" ? nil : $0 } ?? fallbackBranch
+        let branch = sourceBranch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? detectedBranch
+        let appName = inspection.appProductsByScheme?[scheme] ?? (scheme.isEmpty ? repo : scheme)
+        let safeName = appName.replacingOccurrences(of: " ", with: "-")
         let archivePath = defaultArchivePath(appName: safeName)
-        let appName = scheme.isEmpty ? repo : scheme
         let artifactPath = "\(archivePath)/Products/Applications/\(appName).app"
 
-        return RepositoryConfiguration(
+        var repository = RepositoryConfiguration(
             id: "repo-\(UUID().uuidString.prefix(8).lowercased())",
             name: appName.isEmpty ? repo : appName,
             isEnabled: true,
@@ -265,7 +416,7 @@ final class AppState: ObservableObject {
             ),
             shell: .default,
             publishCommand: """
-            bash "$SHIPHOOK_BUNDLED_PUBLISH_SCRIPT" --version "$SHIPHOOK_VERSION" --artifact "$SHIPHOOK_ARTIFACT_PATH" --app-name "\(appName)" --repo-owner "$SHIPHOOK_GITHUB_OWNER" --repo-name "$SHIPHOOK_GITHUB_REPO" --channel "$SHIPHOOK_RELEASE_CHANNEL" --release-notes "$SHIPHOOK_RELEASE_NOTES_PATH" --docs-dir "$SHIPHOOK_LOCAL_CHECKOUT_PATH/docs" --releases-dir "$SHIPHOOK_LOCAL_CHECKOUT_PATH/release-artifacts" --working-dir "$SHIPHOOK_LOCAL_CHECKOUT_PATH"
+            bash "$SHIPHOOK_BUNDLED_PUBLISH_SCRIPT" --version "$SHIPHOOK_VERSION" --artifact "$SHIPHOOK_ARTIFACT_PATH" --app-name "$SHIPHOOK_APP_NAME" --repo-owner "$SHIPHOOK_GITHUB_OWNER" --repo-name "$SHIPHOOK_GITHUB_REPO" --channel "$SHIPHOOK_RELEASE_CHANNEL" --release-notes "$SHIPHOOK_RELEASE_NOTES_PATH" --docs-dir "$SHIPHOOK_LOCAL_CHECKOUT_PATH/docs" --releases-dir "$SHIPHOOK_LOCAL_CHECKOUT_PATH/release-artifacts" --working-dir "$SHIPHOOK_LOCAL_CHECKOUT_PATH"
             """,
             releaseNotesPath: inspection.releaseNotesPath,
             preferExistingReleaseNotesFile: false,
@@ -282,6 +433,61 @@ final class AppState: ObservableObject {
             notifications: .default,
             signing: .default
         )
+        let siblings = (configuration.repositories + alsoAdding).filter {
+            $0.owner.caseInsensitiveCompare(owner) == .orderedSame && $0.repo.caseInsensitiveCompare(repo) == .orderedSame
+        }
+        if useReleaseNamespace || !siblings.isEmpty {
+            let base = RepositoryConfiguration.suggestedReleaseNamespace(for: scheme)
+            let suggested = base.isEmpty ? "app" : base
+            let taken = Set(siblings.compactMap(\.releaseNamespace))
+            var namespace = suggested
+            var suffix = 2
+            while taken.contains(namespace) {
+                namespace = "\(suggested)-\(suffix)"
+                suffix += 1
+            }
+            repository.releaseNamespace = namespace
+            let archive = defaultArchivePath(appName: "\(safeName)-\(namespace)")
+            repository.xcode?.archivePath = archive
+            repository.xcode?.artifactPath = "\(archive)/Products/Applications/\(appName).app"
+            let feedURL = repository.defaultFeedURL()
+            repository.sparkle?.appcastURL = feedURL
+            repository.releaseNotesPath = nil
+        }
+        let publishingBranch = feedBranch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        repository.feedBranch = publishingBranch.isEmpty ? nil : publishingBranch
+        return repository
+    }
+
+    func validateReleaseDestination(_ repository: RepositoryConfiguration, alsoAdding: [RepositoryConfiguration] = []) throws {
+        if repository.buildMode == .xcodeArchive {
+            _ = try BundleIdentifierOverride.validated(repository.xcode?.bundleIdentifierOverride)
+        }
+        if let namespace = repository.releaseNamespace, !RepositoryConfiguration.isValidReleaseNamespace(namespace) {
+            throw DeveloperJobError("Release namespaces must use lowercase letters, numbers, and hyphens.")
+        }
+        for branch in Set([repository.branch, repository.publishingBranch]) {
+            do {
+                _ = try processRunner.run("/usr/bin/git", arguments: ["check-ref-format", "refs/heads/\(branch)"], currentDirectory: "/")
+            } catch {
+                throw DeveloperJobError("“\(branch)” is not a valid Git branch.")
+            }
+        }
+        let siblings = (configuration.repositories + alsoAdding).filter {
+            $0.id != repository.id && $0.owner.caseInsensitiveCompare(repository.owner) == .orderedSame
+                && $0.repo.caseInsensitiveCompare(repository.repo) == .orderedSame
+        }
+        if let sibling = siblings.first(where: { $0.releaseTagPrefix == repository.releaseTagPrefix }) {
+            throw DeveloperJobError("“\(repository.name)” and “\(sibling.name)” share the same release tags. Give each app its own release namespace.")
+        }
+        func feed(_ config: RepositoryConfiguration) -> String? {
+            let configured = config.sparkle?.appcastURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return configured.isEmpty ? config.defaultFeedURL() : configured
+        }
+        if repository.githubOnlyReleases != true, let feedURL = feed(repository),
+           let sibling = siblings.first(where: { $0.githubOnlyReleases != true && feed($0) == feedURL }) {
+            throw DeveloperJobError("“\(repository.name)” and “\(sibling.name)” point to the same Sparkle feed.")
+        }
     }
 
     func addRepository(_ repository: RepositoryConfiguration) -> String {
@@ -292,6 +498,13 @@ final class AppState: ObservableObject {
 
     func inspectCheckout(localCheckoutPath: String) throws -> ProjectInspectionResult {
         try projectInspector.inspect(localCheckoutPath: localCheckoutPath)
+    }
+
+    func inspectCheckoutInBackground(localCheckoutPath: String) async throws -> ProjectInspectionResult {
+        let inspector = projectInspector
+        return try await Task.detached(priority: .userInitiated) {
+            try inspector.inspect(localCheckoutPath: localCheckoutPath)
+        }.value
     }
 
     func inspectReleaseState(for repository: RepositoryConfiguration) throws -> ReleaseInspection? {
@@ -357,8 +570,8 @@ final class AppState: ObservableObject {
             )
         }
 
-        _ = try processRunner.run(
-            "xcrun",
+        _ = try XcodeTools().run(
+            .xcrun,
             arguments: [
                 "notarytool", "store-credentials", trimmedProfileName,
                 "--apple-id", trimmedAppleID,
@@ -394,6 +607,9 @@ final class AppState: ObservableObject {
     }
 
     func refreshReleaseExplorer(for repositoryID: String, force: Bool) {
+        #if DEBUG && SHIPHOOK_MEDIA
+        return
+        #else
         guard let repository = configuration.repositories.first(where: { $0.id == repositoryID }) else {
             return
         }
@@ -418,7 +634,8 @@ final class AppState: ObservableObject {
                     owner: repository.owner,
                     repo: repository.repo,
                     token: token,
-                    perPage: 30
+                    perPage: 30,
+                    tagPrefix: repository.releaseTagPrefix
                 )
                 await MainActor.run {
                     self.releasesByRepository[repositoryID] = releases
@@ -432,6 +649,7 @@ final class AppState: ObservableObject {
                 }
             }
         }
+        #endif
     }
 
     func rollbackRelease(repositoryID: String, release: GitHubReleaseSummary) {
@@ -457,7 +675,8 @@ final class AppState: ObservableObject {
                     owner: repository.owner,
                     repo: repository.repo,
                     token: token,
-                    perPage: 30
+                    perPage: 30,
+                    tagPrefix: repository.releaseTagPrefix
                 )
 
                 await MainActor.run {
@@ -489,6 +708,19 @@ final class AppState: ObservableObject {
             return
         }
         NSWorkspace.shared.open(url)
+    }
+
+    func desktopWebAccounts() -> [DesktopWebAccount] {
+        webDashboardServer.desktopWebAccounts()
+    }
+
+    func inviteDesktopWebAccount(username: String, baseURL: String?) throws -> URL {
+        let host = configuration.webDashboardLocalAddress ?? "localhost"
+        return try webDashboardServer.inviteDesktopWebAccount(
+            username: username,
+            baseURL: baseURL,
+            localURL: "http://\(host):\(configuration.webDashboardPort)"
+        )
     }
 
     func refreshLaunchAtLoginStatus() {
@@ -535,6 +767,7 @@ final class AppState: ObservableObject {
         switch command {
         case let .saveConfiguration(configuration):
             var nextConfiguration = configuration
+            nextConfiguration.webDashboardLocalAddress = self.configuration.webDashboardLocalAddress
             if nextConfiguration.githubToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
                 || Self.normalizedGitHubToken(nextConfiguration.githubToken) == nil {
                 nextConfiguration.githubToken = self.configuration.githubToken
@@ -584,13 +817,15 @@ final class AppState: ObservableObject {
 
         case let .addRepositoryFromInspection(submission):
             do {
-                let repository = try makeRepositoryFromInspection(
+                var repository = try makeRepositoryFromInspection(
                     localCheckoutPath: submission.localCheckoutPath,
                     fallbackOwner: submission.fallbackOwner,
                     fallbackRepo: submission.fallbackRepo,
                     fallbackBranch: submission.fallbackBranch,
                     selectedScheme: submission.selectedScheme
                 )
+                repository.xcode?.bundleIdentifierOverride = try BundleIdentifierOverride.validated(submission.bundleIdentifierOverride)
+                try validateReleaseDestination(repository)
                 _ = addRepository(repository)
                 saveConfiguration()
                 if let lastGlobalError {
@@ -761,6 +996,7 @@ final class AppState: ObservableObject {
     }
 
     func ensureBuildCommitAuthor(for repositoryID: String, sha: String) {
+        #if !(DEBUG && SHIPHOOK_MEDIA)
         let key = "\(repositoryID)|\(sha.lowercased())"
         if buildCommitAuthors[key] != nil || buildCommitAuthorLookupInFlightKeys.contains(key) {
             return
@@ -809,9 +1045,11 @@ final class AppState: ObservableObject {
                 }
             }
         }
+        #endif
     }
 
     func preloadBuildCommitAuthors(for repositoryID: String) {
+        #if !(DEBUG && SHIPHOOK_MEDIA)
         guard !buildCommitAuthorLookupInFlight.contains(repositoryID) else {
             return
         }
@@ -901,6 +1139,7 @@ final class AppState: ObservableObject {
                 }
             }
         }
+        #endif
     }
 
     func displayedVersion(for repository: RepositoryConfiguration) -> String? {
@@ -922,6 +1161,7 @@ final class AppState: ObservableObject {
     }
 
     func resetBuildState(for repositoryID: String) {
+        guard activeDeveloperJob?.request.repositoryID != repositoryID else { return }
         inFlightBuilds.remove(repositoryID)
         queuedBuilds.removeValue(forKey: repositoryID)
         queuedBuildOrder.removeAll { $0 == repositoryID }
@@ -947,8 +1187,7 @@ final class AppState: ObservableObject {
         guard let repository = configuration.repositories.first(where: { $0.id == repositoryID }) else {
             throw NSError(domain: "ShipHook", code: 910, userInfo: [NSLocalizedDescriptionKey: "Repository not found."])
         }
-        if inFlightBuilds.contains(repositoryID)
-            || activeBuildRepositoryID == repositoryID
+        if activeCheckoutMatches(repository) || inFlightBuilds.contains(repositoryID)
             || queuedBuilds[repositoryID] != nil {
             throw NSError(domain: "ShipHook", code: 911, userInfo: [NSLocalizedDescriptionKey: "This repository is currently being checked or built. Let that finish before recloning."])
         }
@@ -989,7 +1228,10 @@ final class AppState: ObservableObject {
             let result = try processRunner.run(
                 "git",
                 arguments: ["clone", "--branch", repository.branch, "--single-branch", remoteURL, checkoutPath],
-                currentDirectory: parentURL.path
+                currentDirectory: parentURL.path,
+                environment: repository.usesManagedCheckout
+                    ? GitHubGitAuthentication.environment(owner: repository.owner, repository: repository.repo, token: githubToken(for: repository))
+                    : [:]
             )
 
             updateState(for: repositoryID) {
@@ -1022,8 +1264,7 @@ final class AppState: ObservableObject {
         guard let repository = configuration.repositories.first(where: { $0.id == repositoryID }) else {
             throw NSError(domain: "ShipHook", code: 920, userInfo: [NSLocalizedDescriptionKey: "Repository not found."])
         }
-        if inFlightBuilds.contains(repositoryID)
-            || activeBuildRepositoryID == repositoryID
+        if activeCheckoutMatches(repository) || inFlightBuilds.contains(repositoryID)
             || queuedBuilds[repositoryID] != nil {
             throw NSError(domain: "ShipHook", code: 921, userInfo: [NSLocalizedDescriptionKey: "This repository is currently being checked or built. Let that finish before pulling."])
         }
@@ -1093,6 +1334,16 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func activeCheckoutMatches(_ repository: RepositoryConfiguration) -> Bool {
+        guard let activeID = activeBuildRepositoryID ?? activeDeveloperJob?.request.repositoryID,
+              let active = configuration.repositories.first(where: { $0.id == activeID }) else { return false }
+        func checkout(for config: RepositoryConfiguration) -> URL {
+            URL(fileURLWithPath: (config.localCheckoutPath as NSString).expandingTildeInPath)
+                .standardizedFileURL.resolvingSymlinksInPath()
+        }
+        return activeID == repository.id || checkout(for: active) == checkout(for: repository)
+    }
+
     private func normalizeConfiguration() {
         configuration.generatedDataRetentionCount = max(1, configuration.generatedDataRetentionCount)
         configuration.autoPauseFailureCount = max(1, configuration.autoPauseFailureCount)
@@ -1115,8 +1366,16 @@ final class AppState: ObservableObject {
             }
             if var xcode = repository.xcode {
                 xcode.workspacePath = xcode.sanitizedWorkspacePath
+                let bundleID = xcode.bundleIdentifierOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+                xcode.bundleIdentifierOverride = bundleID?.isEmpty == false ? bundleID : nil
                 repository.xcode = xcode
             }
+            let namespace = repository.releaseNamespace?.trimmingCharacters(in: .whitespacesAndNewlines)
+            repository.releaseNamespace = namespace?.isEmpty == false ? namespace : nil
+            let feedBranch = repository.feedBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
+            repository.feedBranch = feedBranch?.isEmpty == false ? feedBranch : nil
+            let archiveBundleID = repository.developerArchiveBundleID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            repository.developerArchiveBundleID = archiveBundleID?.isEmpty == false ? archiveBundleID : nil
             repository.publishCommand = normalizedPublishCommand(repository.publishCommand)
             return repository
         }
@@ -1145,7 +1404,8 @@ final class AppState: ObservableObject {
     private func applyWebDashboardConfiguration() {
         let status = webDashboardServer.configure(
             enabled: configuration.webDashboardEnabled,
-            port: configuration.webDashboardPort
+            port: configuration.webDashboardPort,
+            localAddress: configuration.webDashboardLocalAddress
         )
         webDashboardStatusMessage = status.message
         webDashboardURLString = status.urlString
@@ -1204,7 +1464,6 @@ final class AppState: ObservableObject {
                 $0.buildPhase = .idle
                 $0.buildDetail = nil
                 $0.summary = "Manual releases enabled. Use Check Now to inspect this repository."
-                $0.lastCheckDate = Date()
             }
             return
         }
@@ -1215,7 +1474,6 @@ final class AppState: ObservableObject {
                 $0.buildPhase = .idle
                 $0.buildDetail = nil
                 $0.summary = "Repository is paused"
-                $0.lastCheckDate = Date()
             }
             return
         }
@@ -1244,6 +1502,7 @@ final class AppState: ObservableObject {
         }
 
         do {
+            try validateReleaseDestination(repository)
             let token = githubToken(for: repository)
             let snapshot = try await githubAPI.latestBranchSnapshot(
                 owner: repository.owner,
@@ -1292,12 +1551,12 @@ final class AppState: ObservableObject {
                 return
             }
 
-            if let activeBuildRepositoryID, activeBuildRepositoryID != repository.id {
+            if let activeRepositoryID = activeBuildRepositoryID ?? activeDeveloperJob?.request.repositoryID {
                 queuedBuilds[repository.id] = (repository, snapshot)
                 if !queuedBuildOrder.contains(repository.id) {
                     queuedBuildOrder.append(repository.id)
                 }
-                let activeName = configuration.repositories.first(where: { $0.id == activeBuildRepositoryID })?.name ?? activeBuildRepositoryID
+                let activeName = configuration.repositories.first(where: { $0.id == activeRepositoryID })?.name ?? activeRepositoryID
                 updateState(for: repository.id) {
                     $0.activity = .building
                     $0.buildPhase = .queued
@@ -1807,8 +2066,9 @@ final class AppState: ObservableObject {
     }
 
     private func startNextQueuedBuildIfPossible() {
-        guard activeBuildRepositoryID == nil,
-              let nextID = queuedBuildOrder.first,
+        guard activeBuildRepositoryID == nil, activeDeveloperJob == nil else { return }
+        if startNextDeveloperJobIfPossible() { return }
+        guard let nextID = queuedBuildOrder.first,
               let next = queuedBuilds[nextID] else {
             return
         }
@@ -1818,6 +2078,401 @@ final class AppState: ObservableObject {
         Task {
             await check(repository: next.repository, force: true)
         }
+    }
+
+    private func registerDeveloperProject(
+        _ setup: DeveloperProjectSetup,
+        identity: String?,
+        profile: String?,
+        sparkle: Bool
+    ) async throws -> DeveloperProject {
+        func existingProject() -> RepositoryConfiguration? {
+            configuration.repositories.first {
+                "\($0.owner)/\($0.repo)".caseInsensitiveCompare(setup.slug) == .orderedSame
+                    && $0.branch == setup.branch && $0.buildMode == .xcodeArchive && $0.xcode?.scheme == setup.scheme
+            }
+        }
+
+        if let existing = existingProject() {
+            return developerProject(existing, canPublish: true, canImportArchive: true)
+        }
+        let parent = configStore.managedCheckoutsDirectory
+        let checkout = parent.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let remote = "https://github.com/\(setup.slug).git"
+        let token = githubToken()
+        let inspector = projectInspector
+        var keepCheckout = false
+        defer {
+            if !keepCheckout { try? FileManager.default.removeItem(at: checkout) }
+        }
+        let inspection = try await Task.detached(priority: .userInitiated) {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            let runner = ProcessCommandRunner()
+            _ = try runner.run("/usr/bin/git", arguments: ["check-ref-format", "refs/heads/\(setup.branch)"], currentDirectory: parent.path)
+            do {
+                _ = try runner.run("/usr/bin/git", arguments: [
+                    "clone", "--branch", setup.branch, "--single-branch", "--recurse-submodules", "--", remote, checkout.path
+                ], currentDirectory: parent.path, environment: GitHubGitAuthentication.environment(owner: setup.owner, repository: setup.repository, token: token))
+            } catch {
+                throw DeveloperJobError("The build Mac could not clone \(setup.slug) at \(setup.branch). Push the branch to GitHub and check the build Mac’s GitHub access.\n\(error.localizedDescription)")
+            }
+            let inspection = try inspector.inspect(localCheckoutPath: checkout.path)
+            guard inspection.branch == setup.branch else {
+                throw DeveloperJobError("Push the Git branch \(setup.branch) before adding this project.")
+            }
+            guard inspection.schemes.contains(setup.scheme) else {
+                throw DeveloperJobError("The scheme “\(setup.scheme)” is missing from the build Mac checkout. Share the scheme in Xcode, then commit and push it to \(setup.branch).")
+            }
+            let root = checkout.resolvingSymlinksInPath().path
+            for path in [inspection.workspacePath, inspection.projectPath].compactMap({ $0 }) {
+                guard URL(fileURLWithPath: path).resolvingSymlinksInPath().path.hasPrefix(root + "/") else {
+                    throw DeveloperJobError("The Xcode project must be inside the GitHub checkout.")
+                }
+            }
+            return inspection
+        }.value
+        let candidate = try makeRepositoryFromInspection(
+            localCheckoutPath: checkout.path, fallbackOwner: setup.owner, fallbackRepo: setup.repository,
+            fallbackBranch: setup.branch, selectedScheme: setup.scheme, inspection: inspection,
+            sourceBranch: setup.branch, alsoAdding: lastSavedConfiguration.repositories
+        )
+        guard let xcode = candidate.xcode else { throw DeveloperJobError("No Xcode scheme was configured.") }
+        let releasePlanner = releasePlanner
+        let metadata = try await Task.detached(priority: .userInitiated) {
+            try releasePlanner.inspectProject(xcode: xcode, environment: [:], macOSOnly: true)
+        }.value
+
+        if let existing = existingProject() {
+            return developerProject(existing, canPublish: true, canImportArchive: true)
+        }
+        var repository = try makeRepositoryFromInspection(
+            localCheckoutPath: checkout.path, fallbackOwner: setup.owner, fallbackRepo: setup.repository,
+            fallbackBranch: setup.branch, selectedScheme: setup.scheme, inspection: inspection,
+            sourceBranch: setup.branch, alsoAdding: lastSavedConfiguration.repositories
+        )
+        repository.owner = setup.owner
+        repository.repo = setup.repository
+        repository.releaseMode = .manual
+        repository.githubOnlyReleases = !sparkle
+        if let name = metadata.appName {
+            repository.name = name
+            repository.xcode?.appName = name
+            if let archive = repository.xcode?.archivePath {
+                repository.xcode?.artifactPath = "\(archive)/Products/Applications/\(name).app"
+            }
+        }
+        repository.developerArchiveBundleID = metadata.bundleIdentifier
+        repository.signing = try developerSetupSigning(setup, identity: identity, profile: profile, projectTeam: metadata.teamID)
+        try validateReleaseDestination(repository, alsoAdding: lastSavedConfiguration.repositories)
+
+        var persisted = lastSavedConfiguration
+        persisted.repositories.append(repository)
+        try configStore.saveConfiguration(persisted)
+        lastSavedConfiguration = persisted
+        _ = addRepository(repository)
+        keepCheckout = true
+        return developerProject(repository, canPublish: true, canImportArchive: true)
+    }
+
+    private func developerSetupSigning(
+        _ setup: DeveloperProjectSetup,
+        identity: String?,
+        profile: String?,
+        projectTeam: String?
+    ) throws -> SigningConfiguration {
+        let reusable = configuration.repositories.first {
+            "\($0.owner)/\($0.repo)".caseInsensitiveCompare(setup.slug) == .orderedSame
+                && $0.signing?.notarizationProfile?.isEmpty == false
+        }?.signing
+        let identities = availableSigningIdentities.filter(\.isRecommendedForSparkle)
+        let teamMatches = identities.filter { $0.teamID == projectTeam }
+        let selectedIdentity: SigningIdentity?
+        if let identity, !identity.isEmpty {
+            guard let match = identities.first(where: { $0.commonName == identity }) else {
+                throw DeveloperJobError("That signing identity is no longer available on the build Mac.")
+            }
+            selectedIdentity = match
+        } else {
+            selectedIdentity = identities.first(where: { $0.commonName == reusable?.codeSignIdentity })
+                ?? (teamMatches.count == 1 ? teamMatches.first : nil)
+                ?? (identities.count == 1 ? identities.first : nil)
+        }
+        let selectedProfile: String?
+        if let profile, !profile.isEmpty {
+            guard availableNotarizationProfiles.contains(profile) else {
+                throw DeveloperJobError("That notarization profile is no longer available on the build Mac.")
+            }
+            selectedProfile = profile
+        } else {
+            selectedProfile = reusable?.notarizationProfile
+                ?? (availableNotarizationProfiles.count == 1 ? availableNotarizationProfiles.first : nil)
+        }
+        return SigningConfiguration(
+            developmentTeam: selectedIdentity?.teamID,
+            codeSignIdentity: selectedIdentity?.commonName,
+            codeSignStyle: selectedIdentity == nil ? .automatic : .manual,
+            notarizationProfile: selectedProfile
+        )
+    }
+
+    private func developerSigningSetupNotice(_ repository: RepositoryConfiguration) -> String? {
+        guard repository.usesManagedCheckout else { return nil }
+        if repository.signing?.developmentTeam?.isEmpty != false || repository.signing?.notarizationProfile?.isEmpty != false {
+            return "Choose a Developer ID Application identity and notarization profile on the build Mac for distribution builds."
+        }
+        return nil
+    }
+
+    private func developerProject(
+        _ repository: RepositoryConfiguration, canPublish: Bool, canImportArchive: Bool, canRunWorkingCopy: Bool = false
+    ) -> DeveloperProject {
+        let iconDataURL = repository.xcode.map { ($0.artifactPath as NSString).expandingTildeInPath }.flatMap { path in
+            FileManager.default.fileExists(atPath: path) && URL(fileURLWithPath: path).pathExtension == "app"
+                ? Self.pngDataURL(from: NSWorkspace.shared.icon(forFile: path)) : nil
+        }
+        let state = repoStates[repository.id]
+        let mode: DeveloperProjectServerStatus.Mode = repository.releaseMode == .manual
+            ? .manual : (repository.isEnabled ? .monitoring : .paused)
+        let serverStatus = DeveloperProjectServerStatus(
+            mode: mode, activity: state?.activity.rawValue, summary: state?.buildDetail ?? state?.summary,
+            lastCheck: state?.lastCheckDate, lastBuild: state?.lastSuccessDate, lastBuiltCommit: state?.lastBuiltSHA
+        )
+        return DeveloperProject(
+            id: repository.id, name: repository.name, owner: repository.owner, repository: repository.repo,
+            releaseBranch: repository.branch, testBranches: developerBranches(for: repository), canPublish: canPublish,
+            canImportArchive: canImportArchive && (try? validateArchiveConfiguration(repository)) != nil,
+            releaseTagPrefix: repository.releaseTagPrefix,
+            setupNotice: developerSigningSetupNotice(repository),
+            publishesSparkleFeed: repository.githubOnlyReleases != true,
+            supportsPreviewBuilds: true, canRunWorkingCopy: canRunWorkingCopy, iconDataURL: iconDataURL,
+            serverStatus: serverStatus, xcodeScheme: repository.xcode?.scheme, xcodeProductName: repository.xcode?.appName
+        )
+    }
+
+    private func handleDeveloperCommand(_ command: DeveloperServerCommand) throws -> DeveloperServerResponse {
+        guard let repository = configuration.repositories.first(where: { $0.id == command.repositoryID }),
+              repository.buildMode == .xcodeArchive else {
+            throw DeveloperJobError("This project is unavailable or has no Xcode archive configuration.")
+        }
+        switch command {
+        case let .project(_, canPublish, canImportArchive, canRunWorkingCopy):
+            return .project(developerProject(repository, canPublish: canPublish, canImportArchive: canImportArchive,
+                                             canRunWorkingCopy: canRunWorkingCopy))
+        case let .submit(request):
+            let sha = request.commit
+            guard request.archiveName == nil, request.action != .workingCopy, sha.utf8.count == 40,
+                  sha.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                throw DeveloperJobError("Send the full Git commit SHA.")
+            }
+            if !request.action.isPrivateBuild { try validateReleaseDestination(repository) }
+            guard developerRequestAllowed(request, for: repository) else {
+                throw DeveloperJobError("This branch is not enabled for the requested action.")
+            }
+            if request.action != .preview, let notice = developerSigningSetupNotice(repository) {
+                throw DeveloperJobError(notice)
+            }
+            let job = try developerJobs.enqueue(request)
+            startNextQueuedBuildIfPossible()
+            return .job(job)
+        case let .runWorkingCopy(_, tokenID, input):
+            guard developerBranches(for: repository).contains(input.branch),
+                  input.baseCommit.utf8.count == 40, input.baseCommit.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                  input.patch.count <= DeveloperWorkingCopyBuild.maximumPatchBytes else {
+                throw DeveloperJobError("Send a working copy based on a pushed commit on an enabled branch, up to 12 MiB of changes.")
+            }
+            guard repository.signing?.notarizationProfile?.isEmpty == false else {
+                throw DeveloperJobError("Configure a Developer ID signing identity and notarization profile on the build Mac.")
+            }
+            let job = try developerJobs.enqueueWorkingCopy(input, repositoryID: repository.id, tokenID: tokenID)
+            startNextQueuedBuildIfPossible()
+            return .job(job)
+        case let .stopWorkingCopy(_, tokenID, id):
+            guard var job = developerJobs.jobs(for: repository.id).first(where: { $0.id == id }),
+                  job.request.action == .workingCopy, developerJobs.canAccess(job, tokenID: tokenID) else {
+                throw DeveloperJobError("The working-copy run is unavailable.")
+            }
+            if job.state == .queued {
+                job.state = .cancelled
+                job.detail = "Stopped"
+                developerJobs.removeSource(for: job.id)
+                developerJobs.update(job)
+                developerJobs.prune(repositoryID: repository.id, keep: configuration.generatedDataRetentionCount)
+            } else if activeDeveloperJob?.id == id {
+                activeWorkingCopyCancellation?.cancel()
+                job.detail = "Stopping the build"
+                activeDeveloperJob = job
+                developerJobs.update(job)
+            }
+            return .job(job)
+        case let .jobs(_, tokenID):
+            return .jobs(developerJobs.jobs(for: repository.id).filter { developerJobs.canAccess($0, tokenID: tokenID) })
+        case let .file(_, tokenID, id, file):
+            guard let job = developerJobs.jobs(for: repository.id).first(where: { $0.id == id }),
+                  developerJobs.canAccess(job, tokenID: tokenID), file != .download || job.hasDownload else {
+                throw DeveloperJobError("The requested build file is unavailable.")
+            }
+            let path = developerJobs.directory(for: job.id).appendingPathComponent(file.rawValue)
+            return .file(path)
+        case let .beginArchive(_, tokenID, input):
+            try validateArchiveConfiguration(repository)
+            return .upload(try developerJobs.beginUpload(input, repositoryID: repository.id, tokenID: tokenID))
+        case let .archiveChunk(_, tokenID, id, offset, data):
+            return .offset(try developerJobs.writeChunk(id: id, tokenID: tokenID, offset: offset, data: data))
+        case let .finishArchive(_, tokenID, id):
+            try validateArchiveConfiguration(repository)
+            let job = try developerJobs.finishUpload(id: id, tokenID: tokenID)
+            startNextQueuedBuildIfPossible()
+            return .job(job)
+        case let .cancelArchive(_, tokenID, id):
+            developerJobs.cancelUpload(id: id, tokenID: tokenID)
+            return .canceled(true)
+        }
+    }
+
+    private func validateArchiveConfiguration(_ repository: RepositoryConfiguration) throws {
+        guard repository.developerArchiveBundleID?.isEmpty == false,
+              repository.signing?.developmentTeam?.isEmpty == false,
+              repository.signing?.notarizationProfile?.isEmpty == false else {
+            throw DeveloperJobError("Archive imports require a bundle identifier, Developer ID team, and notarization profile on the build Mac.")
+        }
+    }
+
+    private func startNextDeveloperJobIfPossible() -> Bool {
+        while var job = developerJobs.jobs.filter({ $0.state == .queued }).min(by: { $0.createdAt < $1.createdAt }) {
+            guard let repository = configuration.repositories.first(where: { $0.id == job.request.repositoryID }),
+                  repository.buildMode == .xcodeArchive,
+                  developerRequestAllowed(job.request, for: repository) else {
+                job.state = .failed
+                job.detail = "The project or branch configuration changed while the job was queued."
+                developerJobs.removeSource(for: job.id)
+                developerJobs.update(job)
+                continue
+            }
+            job.state = .running
+            job.detail = "Preparing the requested commit"
+            developerJobs.update(job)
+            activeDeveloperJob = job
+            activeWorkingCopyCancellation = job.request.action == .workingCopy ? CommandCancellation() : nil
+            runDeveloperJob(job, repository: repository)
+            return true
+        }
+        return false
+    }
+
+    private func developerBranches(for repository: RepositoryConfiguration) -> [String] {
+        let branches = ([repository.branch] + repository.developerTestBranches)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return Array(Set(branches)).sorted()
+    }
+
+    private func developerRequestAllowed(_ request: DeveloperJobRequest, for repository: RepositoryConfiguration) -> Bool {
+        if request.archiveName != nil {
+            return request.action == .test && (try? validateArchiveConfiguration(repository)) != nil
+        }
+        if request.action.isPrivateBuild { return developerBranches(for: repository).contains(request.branch) }
+        return request.branch == repository.branch && (repository.releaseMode == .manual || repository.isEnabled)
+    }
+
+    private func runDeveloperJob(_ job: DeveloperJob, repository: RepositoryConfiguration) {
+        let request = job.request
+        let id = job.id
+        let directory = developerJobs.directory(for: id)
+        let token = githubToken(for: repository)
+        let cancellation = activeWorkingCopyCancellation
+        let runner = cancellation.map { PipelineRunner(cancellation: $0) } ?? pipelineRunner
+        let github = githubAPI
+        Task.detached { [weak self] in
+            var finished = job
+            var release: (GitHubBranchSnapshot, PipelineOutcome)?
+            do {
+                let path = directory.appendingPathComponent(DeveloperServerFile.log.rawValue)
+                try Data().write(to: path)
+                let handle = try FileHandle(forWritingTo: path)
+                defer { try? handle.close() }
+                let output: (String) -> Void = { chunk in
+                    try? handle.write(contentsOf: Data(chunk.utf8))
+                }
+                let stage: (String) -> Void = { [weak self] detail in
+                    Task { @MainActor [weak self] in self?.updateDeveloperStage(id: id, detail: detail) }
+                }
+                let privateStage: (DeveloperBuildStage) -> Void = { [weak self] stage in
+                    Task { @MainActor [weak self] in
+                        self?.updateDeveloperStage(id: id, detail: stage.title, stage: stage)
+                    }
+                }
+                if request.action.isPrivateBuild {
+                    if request.archiveName != nil {
+                        finished.version = try runner.exportPrivateArchive(repository: repository, directory: directory, onStageChange: privateStage, onOutput: output)
+                    } else {
+                        finished.version = try runner.runPrivateBuild(repository: repository, request: request, directory: directory, githubToken: token, onStageChange: privateStage, onOutput: output)
+                    }
+                    finished.state = .completed
+                    finished.hasDownload = true
+                    finished.detail = request.action == .preview
+                        ? "Private preview ready to download. Signed ad hoc for development."
+                        : "Signed and notarized app ready to download."
+                } else {
+                    let snapshot = try await github.latestBranchSnapshot(owner: repository.owner, repo: repository.repo, branch: request.branch, token: token)
+                    guard snapshot.sha == request.commit else {
+                        throw DeveloperJobError("The release branch moved. Review its current commit and submit a new release.")
+                    }
+                    let channel: ReleaseChannel = request.action == .beta ? .beta : .stable
+                    let result = try runner.run(repository: repository, snapshot: snapshot, githubToken: token, pinnedChannel: channel, onStageChange: { stage($0.developerDescription) }, onOutput: output)
+                    release = (snapshot, result)
+                    finished.version = result.version
+                    finished.state = result.skippedPublish ? .skipped : .completed
+                    finished.detail = result.summary
+                }
+            } catch {
+                finished.state = .failed
+                if case CommandError.nonZeroExit = error {
+                    finished.detail = error.localizedDescription
+                } else {
+                    finished.detail = Self.conciseErrorDescription(error)
+                }
+            }
+            await self?.finishDeveloperJob(finished, repository: repository, release: release)
+        }
+    }
+
+    private func updateDeveloperStage(id: UUID, detail: String, stage: DeveloperBuildStage? = nil) {
+        guard var job = activeDeveloperJob, job.id == id, activeWorkingCopyCancellation?.isCancelled != true else { return }
+        job.detail = detail
+        job.stage = stage
+        activeDeveloperJob = job
+        developerJobs.update(job)
+    }
+
+    private func finishDeveloperJob(_ result: DeveloperJob, repository: RepositoryConfiguration, release: (GitHubBranchSnapshot, PipelineOutcome)?) {
+        var job = result
+        if activeWorkingCopyCancellation?.isCancelled == true {
+            job.state = .cancelled
+            job.detail = "Stopped"
+            job.hasDownload = false
+            try? FileManager.default.removeItem(at: developerJobs.directory(for: job.id).appendingPathComponent("app.zip"))
+        }
+        activeWorkingCopyCancellation = nil
+        activeDeveloperJob = nil
+        developerJobs.removeSource(for: job.id)
+        developerJobs.update(job)
+        developerJobs.prune(repositoryID: repository.id, keep: configuration.generatedDataRetentionCount)
+        if let (snapshot, outcome) = release, !outcome.skippedPublish {
+            appendBuildRecord(BuildRecord(
+                id: job.id.uuidString, repositoryID: repository.id, repositoryName: repository.name,
+                version: outcome.version, sha: outcome.builtSHA, builtAt: Date(), releaseChannel: outcome.releaseChannel,
+                authorLogin: snapshot.authorLogin, authorAvatarURL: snapshot.authorAvatarURL,
+                authorProfileURL: snapshot.authorProfileURL, summary: outcome.summary, logPath: outcome.logPath
+            ))
+            updateState(for: repository.id) {
+                $0.lastBuiltSHA = outcome.builtSHA
+                $0.lastSuccessDate = Date()
+                $0.summary = outcome.summary
+                $0.releaseChannel = outcome.releaseChannel
+            }
+            refreshReleaseExplorer(for: repository.id, force: true)
+        }
+        startNextQueuedBuildIfPossible()
     }
 
     private func shouldIgnore(snapshot: GitHubBranchSnapshot) -> Bool {
@@ -1928,7 +2583,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    private static func conciseErrorDescription(_ error: Error) -> String {
+    nonisolated private static func conciseErrorDescription(_ error: Error) -> String {
         let raw = error.localizedDescription
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else {
@@ -2220,7 +2875,7 @@ final class AppState: ObservableObject {
         return "https://github.com/\(repository.owner)/\(repository.repo).git"
     }
 
-    private func githubToken(for repository: RepositoryConfiguration) -> String? {
+    private func githubToken(for repository: RepositoryConfiguration? = nil) -> String? {
         let keychainToken = (try? GlobalGitHubTokenStore.loadToken()) ?? nil
         if let normalizedToken = Self.normalizedGitHubToken(keychainToken) {
             return normalizedToken
@@ -2230,7 +2885,7 @@ final class AppState: ObservableObject {
             return inlineToken
         }
 
-        let tokenEnvVar = repository.githubTokenEnvVar ?? configuration.githubTokenEnvVar
+        let tokenEnvVar = repository?.githubTokenEnvVar ?? configuration.githubTokenEnvVar
         return tokenEnvVar.flatMap { Self.normalizedGitHubToken(ProcessInfo.processInfo.environment[$0]) }
     }
 
@@ -2300,18 +2955,23 @@ final class AppState: ObservableObject {
             )
         }
 
-        let checkoutPath = (repository.localCheckoutPath as NSString).expandingTildeInPath
-        let channel: ReleaseChannel = release.isBeta ? .beta : .stable
-        let docsRoot = "\(checkoutPath)/docs"
-        let appcastPath = channel == .beta ? "\(docsRoot)/beta/appcast.xml" : "\(docsRoot)/appcast.xml"
-        let releaseNotesPath = channel == .beta
-            ? "\(docsRoot)/beta/release-notes/\(release.versionLabel).html"
-            : "\(docsRoot)/release-notes/\(release.versionLabel).html"
-
+        let sourceCheckout = (repository.localCheckoutPath as NSString).expandingTildeInPath
+        let branch = repository.publishingBranch
+        let ref = "refs/heads/\(branch)"
         let processRunner = ProcessCommandRunner()
-        _ = try processRunner.run("git", arguments: ["fetch", "origin", repository.branch, "--tags"], currentDirectory: checkoutPath)
-        _ = try processRunner.run("git", arguments: ["checkout", repository.branch], currentDirectory: checkoutPath)
-        _ = try processRunner.run("git", arguments: ["pull", "--ff-only", "origin", repository.branch], currentDirectory: checkoutPath)
+        _ = try processRunner.run("git", arguments: ["check-ref-format", ref], currentDirectory: sourceCheckout)
+        let remoteRef = "refs/remotes/origin/\(branch)"
+        _ = try processRunner.run("git", arguments: ["fetch", "--no-tags", "origin", "+\(ref):\(remoteRef)"], currentDirectory: sourceCheckout)
+        let worktree = FileManager.default.temporaryDirectory.appendingPathComponent("shiphook-rollback-\(UUID().uuidString)")
+        let checkoutPath = worktree.path
+        _ = try processRunner.run("git", arguments: ["worktree", "add", "--detach", checkoutPath, remoteRef], currentDirectory: sourceCheckout)
+        defer {
+            _ = try? processRunner.run("git", arguments: ["worktree", "remove", "--force", checkoutPath], currentDirectory: sourceCheckout)
+        }
+        let channel: ReleaseChannel = release.isBeta ? .beta : .stable
+        let docsRoot = "\(checkoutPath)/\(repository.channelDirectory(channel))"
+        let appcastPath = "\(docsRoot)/appcast.xml"
+        let releaseNotesPath = "\(docsRoot)/release-notes/\(release.versionLabel).html"
 
         guard FileManager.default.fileExists(atPath: appcastPath) else {
             throw NSError(
@@ -2342,9 +3002,10 @@ final class AppState: ObservableObject {
         }
 
         var gitTargets = [appcastPath]
-        gitTargets.append(releaseNotesPath)
-        _ = try processRunner.run("git", arguments: ["add", "--"] + gitTargets, currentDirectory: checkoutPath)
-        _ = try processRunner.run("git", arguments: ["add", "-u", "--"] + gitTargets, currentDirectory: checkoutPath)
+        if (try? processRunner.run("git", arguments: ["ls-files", "--error-unmatch", "--", releaseNotesPath], currentDirectory: checkoutPath)) != nil {
+            gitTargets.append(releaseNotesPath)
+        }
+        _ = try processRunner.run("git", arguments: ["add", "-A", "--"] + gitTargets, currentDirectory: checkoutPath)
 
         let staged = try processRunner
             .run("git", arguments: ["diff", "--cached", "--name-only", "--"] + gitTargets, currentDirectory: checkoutPath)
@@ -2361,7 +3022,7 @@ final class AppState: ObservableObject {
         let channelPrefix = channel == .beta ? "beta " : ""
         let commitMessage = "chore(shiphook): rollback \(channelPrefix)release \(release.versionLabel) [shiphook skip]"
         _ = try processRunner.run("git", arguments: ["commit", "-m", commitMessage], currentDirectory: checkoutPath)
-        _ = try processRunner.run("git", arguments: ["push", "origin", repository.branch], currentDirectory: checkoutPath)
+        _ = try processRunner.run("git", arguments: ["push", "origin", "HEAD:\(ref)"], currentDirectory: checkoutPath)
 
         try await githubAPI.deleteRelease(
             owner: repository.owner,
@@ -2809,4 +3470,65 @@ private enum GlobalGitHubTokenStore {
         }
         return String(data: data, encoding: .utf8)
     }
+}
+
+struct RepositoryIconResolver {
+    private let fileManager = FileManager.default
+
+    func resolveIcon(for repository: RepositoryConfiguration) -> NSImage {
+        #if DEBUG && SHIPHOOK_MEDIA
+        let icons: [String: (String, NSColor)] = [
+            "tidal-notes": ("water.waves", .systemIndigo),
+            "fieldwork": ("map.fill", .systemTeal),
+            "relay-studio": ("waveform", .systemOrange),
+            "papertrail": ("document.fill", .systemPurple)
+        ]
+        if let (symbol, color) = icons[repository.id] {
+            return NSImage(size: NSSize(width: 56, height: 56), flipped: false) { rect in
+                color.setFill()
+                NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), xRadius: 13, yRadius: 13).fill()
+                NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                    .withSymbolConfiguration(.init(paletteColors: [.white]))?
+                    .draw(in: rect.insetBy(dx: 13, dy: 13))
+                return true
+            }
+        }
+        #endif
+        if let artifactPath = repository.xcode?.artifactPath {
+            let expandedPath = (artifactPath as NSString).expandingTildeInPath
+            if fileManager.fileExists(atPath: expandedPath) {
+                return NSWorkspace.shared.icon(forFile: expandedPath)
+            }
+        }
+
+        let checkoutPath = (repository.localCheckoutPath as NSString).expandingTildeInPath
+        if fileManager.fileExists(atPath: checkoutPath) {
+            return NSWorkspace.shared.icon(forFile: checkoutPath)
+        }
+
+        if let projectPath = repository.xcode?.projectPath {
+            let expandedProjectPath = (projectPath as NSString).expandingTildeInPath
+            if fileManager.fileExists(atPath: expandedProjectPath) {
+                return NSWorkspace.shared.icon(forFile: expandedProjectPath)
+            }
+        }
+
+        if let workspacePath = repository.xcode?.workspacePath {
+            let expandedWorkspacePath = (workspacePath as NSString).expandingTildeInPath
+            if fileManager.fileExists(atPath: expandedWorkspacePath) {
+                return NSWorkspace.shared.icon(forFile: expandedWorkspacePath)
+            }
+        }
+
+        if #available(macOS 12.0, *) {
+            return NSWorkspace.shared.icon(for: .application)
+        }
+
+        if let image = NSImage(named: NSImage.applicationIconName) {
+            return image
+        }
+
+        return NSImage(size: NSSize(width: 64, height: 64))
+    }
+
 }

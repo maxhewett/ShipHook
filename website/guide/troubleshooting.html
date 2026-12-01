@@ -1,0 +1,35 @@
+<p class="lede">Start with the first failing stage in the build log. Check commands under the same macOS user who runs the agent.</p>
+<h2 id="no-build">A push did not build</h2>
+<ul>
+  <li>Check the configured source branch, repository pause state and release mode. Manual mode waits for <strong>Check Now</strong> or a developer job.</li>
+  <li>Verify that the remote branch has the expected SHA and that the agent can fetch it. Generated appcast commits carrying <code>[shiphook skip]</code> or <code>[skip shiphook]</code> are ignored.</li>
+  <li>Check the queue and latest build history before retrying. Multiple repositories are processed one pipeline at a time.</li>
+</ul>
+<h2 id="archive-fails">Xcode cannot archive the selected scheme</h2>
+<p>Use <code>xcodebuild -list</code> on the configured project or workspace. If the scheme is missing, share it in Xcode and commit the scheme file. Verify the archive action, Release configuration, package resolution and access to any private dependencies. Review the first compiler, linker or export error in the full build log.</p>
+<h2 id="signing-fails">The identity is missing or signing fails</h2>
+<p>Run <code>security find-identity -v -p codesigning</code>. If the identity is absent, check the private key under <strong>My Certificates</strong>, the build user’s keychain availability and the identity’s validity. If signed components use an unexpected team, review the project’s manual signing overrides. See <a href="/wiki/signing/">Signing and notarisation</a>.</p>
+<h2 id="notary-rejected">Notarisation was rejected</h2>
+<p>Copy the submission ID from the build log and run <code>xcrun notarytool log</code> with the same profile. Fix the issues Apple reports for the app, frameworks or embedded executables before retrying. If submitting fails before Apple returns an ID, use <code>xcrun notarytool history</code> to check the profile and account.</p>
+<h2 id="sparkle-missing">Sparkle does not offer the update</h2>
+<p>Compare <code>SUFeedURL</code> and the published appcast URL, including stable or beta path and namespace. Verify that the latest version compares higher than the installed build, the enclosure is downloadable, and the signing key matches <code>SUPublicEDKey</code>. Check the GitHub Pages serving branch and deploy status if the feed still shows an older item.</p>
+<h2 id="developer-jobs">A developer build or upload fails</h2>
+<ul>
+  <li><strong>Authentication</strong> Verify the dashboard URL and selected project. Repeat browser approval if the connection was revoked. When using a token, check its scopes and expiry.</li>
+  <li><strong>Commit refused</strong> For a pushed-commit test, use a commit on an allowed test branch. For publishing, select the current remote head of the release branch. To test local edits, use <a href="/wiki/developer/#working-copy">Run Working Copy</a>.</li>
+  <li><strong>Archive rejected</strong> Check the archive permission, configured bundle identifier and team, the 512 MiB archive limit and any proxy body limits.</li>
+  <li><strong>Download missing</strong> Confirm the job finished as a private test and is still within the retention window. GitHub/Sparkle releases use their publishing destinations.</li>
+</ul>
+<h2 id="working-copy">Run Working Copy is unavailable or fails</h2>
+<ul>
+  <li><strong>Update the build Mac</strong> Use a ShipHook Server version that supports working-copy builds, then reconnect.</li>
+  <li><strong>Approve Run in your browser</strong> Use the play button to open the browser approval. Choose the same project and enable <strong>Allow running uncommitted source on the build Mac</strong>.</li>
+  <li><strong>Open a checkout to run</strong> Choose a full Git checkout whose GitHub origin matches the connected project. Fetch origin if the app cannot find a pushed ancestor on a branch enabled on the build Mac.</li>
+  <li><strong>Signing setup required</strong> Set up Developer ID and notarisation on the build Mac. <strong>Build Preview</strong> can make an ad hoc signed test ZIP from a pushed commit while distribution signing is being configured.</li>
+  <li><strong>Upload fails</strong> The patch limit is 12 MiB. Allow roughly 17 MiB for the encoded request through a reverse proxy. If Git reports changed submodules, push those changes and update the parent repository before retrying.</li>
+</ul>
+<h2 id="xcode-handoff">Xcode Archive does not open Developer</h2>
+<p>In <strong>Xcode Archives</strong>, check which scheme has handoff enabled. Select that scheme in Xcode and run <strong>Product → Archive</strong>. If handoff is unavailable, verify the checkout is linked and the scheme has an app target enabled for Archive. Use <strong>Choose Archive…</strong> to import a completed <code>.xcarchive</code> directly.</p>
+<h2 id="collect-details">Gather details for a report</h2>
+<p>Record the ShipHook and macOS versions, Xcode version, project type, scheme, branch, failing stage and a redacted log excerpt. Remove credentials, account invitations, local access tokens and private repository details before sharing it.</p>
+<p><a href="https://github.com/maxhewett/ShipHook/issues">Open ShipHook issues</a></p>

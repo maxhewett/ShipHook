@@ -1,8 +1,81 @@
+import CommonCrypto
 import CryptoKit
 import Darwin
 import Foundation
 import Security
 import Swifter
+
+private enum WebDashboardBrand {
+    static let css = """
+    :root {
+      color-scheme: light dark;
+      --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-display: "Avenir Next", var(--font-body);
+      --font-mono: ui-monospace, "SF Mono", Consolas, monospace;
+      --control-radius: 6px;
+      --surface-radius: 8px;
+      --bg: #141a2b;
+      --sidebar: #111831;
+      --surface: #1c243a;
+      --well: #101725;
+      --selected: #252f55;
+      --hover: #222b43;
+      --text: #f3f5ff;
+      --muted: #b0bad3;
+      --line: #343e58;
+      --line-strong: #52617e;
+      --accent: #c2ccff;
+      --accent-2: #a6c9ff;
+      --action: #c2ccff;
+      --action-ink: #151d3b;
+      --action-hover: #dce3ff;
+      --success: #86d9b4;
+      --warning: #f4ca7b;
+      --danger: #ffa2ae;
+      --scrim: #090d18b8;
+      --overlay-shadow: 0 18px 50px #05081466;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8f8f4;
+        --sidebar: #efefeb;
+        --surface: #fff;
+        --well: #f0f1ee;
+        --selected: #e6e9fb;
+        --hover: #eaece7;
+        --text: #171a2a;
+        --muted: #4e5363;
+        --line: #cdd0d7;
+        --line-strong: #a3aabb;
+        --accent: #343ca3;
+        --accent-2: #234f99;
+        --action: #171a2a;
+        --action-ink: #fff;
+        --action-hover: #343ca3;
+        --success: #176248;
+        --warning: #815105;
+        --danger: #a53046;
+        --scrim: #232b4b66;
+        --overlay-shadow: 0 18px 50px #171a2a29;
+      }
+    }
+    """
+
+    static let favicon = """
+    <link rel="icon" type="image/png" href="/assets/glyph-light.png" media="(prefers-color-scheme: light)">
+    <link rel="icon" type="image/png" href="/assets/glyph-dark.png" media="(prefers-color-scheme: dark)">
+    """
+
+    static func glyph(cssClass: String, developer: Bool = false) -> String {
+        let name = developer ? "developer-glyph" : "glyph"
+        return """
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="/assets/\(name)-dark.png">
+          <img class="\(cssClass)" src="/assets/\(name)-light.png" alt="">
+        </picture>
+        """
+    }
+}
 
 struct WebDashboardSnapshot: Codable {
     var generatedAt: Date
@@ -160,6 +233,7 @@ struct WebDashboardRepositoryInspectionSubmission: Codable {
     var fallbackRepo: String
     var fallbackBranch: String
     var selectedScheme: String?
+    var bundleIdentifierOverride: String?
 }
 
 struct WebDashboardGitHubLinkRequest: Codable {
@@ -396,6 +470,7 @@ private struct WebDashboardSecurityStateResponse: Codable {
         var name: String
         var prefix: String
         var scopes: [String]?
+        var repositoryID: String?
         var createdAt: Date
         var expiresAt: Date?
         var lastUsedAt: Date?
@@ -410,9 +485,20 @@ private struct WebDashboardSecurityStateResponse: Codable {
     var auditEntries: [AuditEntry]
 }
 
+private struct DeveloperSignInLinks {
+    let id: UUID?
+
+    var returnTo: String { id.map { "/developer/connect?id=\($0.uuidString)" } ?? "/" }
+    var passwordChange: String {
+        "/security?force-password=1" + (id.map { "&developerSignIn=\($0.uuidString)" } ?? "")
+    }
+    var login: String { "/api/auth/login" + (id.map { "?developerSignIn=\($0.uuidString)" } ?? "") }
+}
+
 private struct WebDashboardAPITokenCreateRequest: Codable {
     var name: String
     var scopes: [String]?
+    var repositoryID: String?
     var expiresInDays: Int?
     var expiresAt: Date?
 }
@@ -472,6 +558,51 @@ private struct WebDashboardAPIFileReadResponse: Codable {
     var size: Int64
 }
 
+enum DeveloperServerFile: String {
+    case log = "console.log"
+    case download = "app.zip"
+}
+
+struct DesktopWebAccount: Identifiable {
+    let username: String
+    let needsSetup: Bool
+
+    var id: String { username }
+}
+
+enum DeveloperServerCommand {
+    case project(String, canPublish: Bool, canImportArchive: Bool, canRunWorkingCopy: Bool = false)
+    case jobs(String, tokenID: String)
+    case submit(DeveloperJobRequest)
+    case runWorkingCopy(String, tokenID: String, DeveloperWorkingCopyBuild)
+    case stopWorkingCopy(String, tokenID: String, UUID)
+    case file(String, tokenID: String, UUID, DeveloperServerFile)
+    case beginArchive(String, String, DeveloperArchiveUpload)
+    case archiveChunk(String, String, UUID, Int, Data)
+    case finishArchive(String, String, UUID)
+    case cancelArchive(String, String, UUID)
+
+    var repositoryID: String {
+        switch self {
+        case let .project(id, _, _, _), let .jobs(id, _), let .file(id, _, _, _),
+             let .runWorkingCopy(id, _, _), let .stopWorkingCopy(id, _, _),
+             let .beginArchive(id, _, _), let .archiveChunk(id, _, _, _, _),
+             let .finishArchive(id, _, _), let .cancelArchive(id, _, _): id
+        case let .submit(request): request.repositoryID
+        }
+    }
+}
+
+enum DeveloperServerResponse {
+    case project(DeveloperProject)
+    case jobs([DeveloperJob])
+    case job(DeveloperJob)
+    case file(URL)
+    case upload(UUID)
+    case offset(Int)
+    case canceled(Bool)
+}
+
 final class WebDashboardServer {
     enum Status: Equatable {
         case stopped
@@ -501,22 +632,33 @@ final class WebDashboardServer {
 
     private let snapshotProvider: @MainActor () -> WebDashboardSnapshot
     private let commandHandler: @MainActor (WebDashboardCommand) -> WebDashboardCommandResponse
-    private let server = HttpServer()
+    private let developerHandler: @MainActor (DeveloperServerCommand) throws -> DeveloperServerResponse
+    private let projectSetupHandler: @MainActor (DeveloperProjectSetup, String?, String?, Bool) async throws -> DeveloperProject
+    private var server = HttpServer()
     private let securityController = WebDashboardSecurityController()
     private let processRunner = ProcessCommandRunner()
     private var isConfigured = false
     private var currentPort: in_port_t?
+    private var currentAddress: String?
     private var status: Status = .stopped
 
     init(
         snapshotProvider: @escaping @MainActor () -> WebDashboardSnapshot,
-        commandHandler: @escaping @MainActor (WebDashboardCommand) -> WebDashboardCommandResponse
+        commandHandler: @escaping @MainActor (WebDashboardCommand) -> WebDashboardCommandResponse,
+        developerHandler: @escaping @MainActor (DeveloperServerCommand) throws -> DeveloperServerResponse,
+        projectSetupHandler: @escaping @MainActor (DeveloperProjectSetup, String?, String?, Bool) async throws -> DeveloperProject
     ) {
         self.snapshotProvider = snapshotProvider
         self.commandHandler = commandHandler
+        self.developerHandler = developerHandler
+        self.projectSetupHandler = projectSetupHandler
     }
 
-    func configure(enabled: Bool, port: Int) -> Status {
+    func configure(enabled: Bool, port: Int, localAddress: String? = nil) -> Status {
+        let address = localAddress ?? "127.0.0.1"
+        if enabled, currentPort.map(Int.init) == port, currentAddress == address, server.operating {
+            return status
+        }
         stop()
 
         guard enabled else {
@@ -529,14 +671,24 @@ final class WebDashboardServer {
             return status
         }
 
+        guard localAddress == nil || ShipHookServerAddress.isPrivateIPv4(address) else {
+            status = .failed(message: "Enter the build Mac’s private IPv4 address, or leave it blank for localhost.")
+            return status
+        }
+
+        if isConfigured {
+            server = HttpServer()
+            isConfigured = false
+        }
         configureRoutesIfNeeded()
 
         let resolvedPort = in_port_t(clamping: port)
         do {
-            server.listenAddressIPv4 = "127.0.0.1"
+            server.listenAddressIPv4 = address
             try server.start(resolvedPort, forceIPv4: true)
             currentPort = resolvedPort
-            status = .running(url: "http://localhost:\(resolvedPort)")
+            currentAddress = address
+            status = .running(url: "http://\(localAddress ?? "localhost"):\(resolvedPort)")
         } catch {
             currentPort = nil
             status = .failed(message: "Web dashboard failed to start: \(error.localizedDescription)")
@@ -549,9 +701,18 @@ final class WebDashboardServer {
         status
     }
 
+    func desktopWebAccounts() -> [DesktopWebAccount] {
+        securityController.desktopWebAccounts()
+    }
+
+    func inviteDesktopWebAccount(username: String, baseURL: String?, localURL: String) throws -> URL {
+        try securityController.inviteDesktopWebAccount(username: username, baseURL: baseURL, localURL: localURL)
+    }
+
     func stop() {
         server.stop()
         currentPort = nil
+        currentAddress = nil
     }
 
     private func configureRoutesIfNeeded() {
@@ -766,6 +927,66 @@ final class WebDashboardServer {
             return self.handleAPICommand(request: request, command: "build")
         }
 
+        server["/api/v1/developer/project"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .project) ?? .internalServerError
+        }
+
+        server.GET["/developer/connect"] = { [weak self] request in
+            self?.developerSignInPage(request: request) ?? .internalServerError
+        }
+        server.POST["/developer/connect/approve"] = { [weak self] request in
+            self?.approveDeveloperSignIn(request: request) ?? .internalServerError
+        }
+        server.GET["/api/v1/developer/setup"] = { [weak self] request in
+            self?.jsonResponse(for: DeveloperServerInfo(supportsProjectSetup: true), request: request) ?? .internalServerError
+        }
+        server.POST["/api/v1/developer/setup/start"] = { [weak self] request in
+            self?.developerSignIn(request: request, action: .startSetup) ?? .internalServerError
+        }
+        server.POST["/api/v1/developer/sign-in/start"] = { [weak self] request in
+            self?.developerSignIn(request: request, action: .start) ?? .internalServerError
+        }
+        server.POST["/api/v1/developer/sign-in/poll"] = { [weak self] request in
+            self?.developerSignIn(request: request, action: .poll) ?? .internalServerError
+        }
+        server.POST["/api/v1/developer/sign-in/cancel"] = { [weak self] request in
+            self?.developerSignIn(request: request, action: .cancel) ?? .internalServerError
+        }
+
+        server["/api/v1/developer/jobs"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .list) ?? .internalServerError
+        }
+
+        server.POST["/api/v1/developer/run"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .runWorkingCopy) ?? .internalServerError
+        }
+        server.POST["/api/v1/developer/run/stop"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .stopWorkingCopy) ?? .internalServerError
+        }
+        server.POST["/api/v1/developer/jobs"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .submit) ?? .internalServerError
+        }
+
+        server["/api/v1/developer/log"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .log) ?? .internalServerError
+        }
+
+        server["/api/v1/developer/download"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .download) ?? .internalServerError
+        }
+        server.POST["/api/v1/developer/archive"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .beginArchive) ?? .internalServerError
+        }
+        server.POST["/api/v1/developer/archive/chunk"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .archiveChunk) ?? .internalServerError
+        }
+        server.POST["/api/v1/developer/archive/finish"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .finishArchive) ?? .internalServerError
+        }
+        server.POST["/api/v1/developer/archive/cancel"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .cancelArchive) ?? .internalServerError
+        }
+
         server.POST["/api/v1/pull"] = { [weak self] request in
             guard let self else { return .internalServerError }
             return self.handleAPICommand(request: request, command: "pull")
@@ -881,18 +1102,10 @@ final class WebDashboardServer {
             return self.rootResponse(for: request)
         }
 
-        server["/assets/glyph-dark.png"] = { [weak self] request in
-            guard let self else {
-                return .internalServerError
+        for name in ["glyph-dark", "glyph-light", "developer-glyph-dark", "developer-glyph-light"] {
+            server["/assets/\(name).png"] = { [weak self] request in
+                self?.brandGlyphResponse(named: name, request: request) ?? .internalServerError
             }
-            return self.bundleImageResponse(named: "shiphoookglyphwhite", ext: "png", request: request)
-        }
-
-        server["/assets/glyph-light.png"] = { [weak self] request in
-            guard let self else {
-                return .internalServerError
-            }
-            return self.bundleImageResponse(named: "shiphoookglyphblack", ext: "png", request: request)
         }
     }
 
@@ -1045,6 +1258,14 @@ final class WebDashboardServer {
         Self.htmlTemplate
     }
 
+    #if DEBUG && SHIPHOOK_MEDIA
+    static func exportMediaFixture(_ snapshot: WebDashboardSnapshot, to directory: URL) throws {
+        // Export render inputs to the capture harness. Production routes and authentication stay in place.
+        try htmlTemplate.write(to: directory.appendingPathComponent("dashboard.html"), atomically: true, encoding: .utf8)
+        try JSONEncoder.webDashboard.encode(snapshot).write(to: directory.appendingPathComponent("dashboard.json"))
+    }
+    #endif
+
     private func apiDocumentationHTML() -> String {
         """
         <!doctype html>
@@ -1053,31 +1274,46 @@ final class WebDashboardServer {
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <title>ShipHook API</title>
+          \(WebDashboardBrand.favicon)
           <style>
-            :root { color-scheme: dark light; --bg:#10141c; --panel:#161b25; --text:#f7efe6; --muted:#aab4c2; --accent:#ff875b; --accent2:#4db8ff; --danger:#ff6d7a; --line:rgba(255,255,255,.1); }
-            @media (prefers-color-scheme: light) { :root { --bg:#f4f8fc; --panel:#fff; --text:#172033; --muted:#617089; --line:rgba(23,32,51,.12); } }
-            * { box-sizing:border-box; } body { margin:0; min-height:100vh; font:14px/1.5 ui-sans-serif, system-ui; color:var(--text); background:radial-gradient(circle at 12% 0%, rgba(255,135,91,.18), transparent 28%), linear-gradient(180deg,var(--bg), color-mix(in srgb,var(--bg) 88%, #4db8ff)); }
-            main { width:min(1180px, calc(100vw - 28px)); margin:0 auto; padding:34px 0 60px; }
-            .masthead, .card { border:1px solid var(--line); background:color-mix(in srgb,var(--panel) 90%, transparent); border-radius:24px; box-shadow:0 24px 80px rgba(0,0,0,.18); }
-            .masthead { display:flex; justify-content:space-between; gap:18px; align-items:center; padding:18px 20px; margin-bottom:18px; }
-            h1 { margin:0; font:800 34px/1 ui-serif, Georgia, serif; letter-spacing:-.04em; } h2 { margin:0 0 10px; font-size:18px; } h3 { margin:0 0 8px; font-size:15px; }
-            p { margin:0 0 12px; color:var(--muted); } code, pre, input, textarea, select { font:12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
-            .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; } .stack { display:grid; gap:16px; }
-            .card { padding:18px; overflow:hidden; } .endpoint { display:grid; gap:10px; border-top:1px solid var(--line); padding-top:14px; margin-top:14px; }
-            .method { display:inline-flex; width:max-content; padding:4px 8px; border-radius:999px; color:var(--accent2); border:1px solid color-mix(in srgb,var(--accent2) 38%, transparent); background:color-mix(in srgb,var(--accent2) 12%, transparent); font-weight:800; }
-            .method.post { color:var(--accent); border-color:color-mix(in srgb,var(--accent) 38%, transparent); background:color-mix(in srgb,var(--accent) 12%, transparent); }
-            button, a.button { display:inline-flex; align-items:center; justify-content:center; gap:8px; border:1px solid var(--line); background:color-mix(in srgb,var(--accent) 16%, transparent); color:var(--text); border-radius:14px; padding:9px 12px; cursor:pointer; text-decoration:none; }
-            button:hover, a.button:hover { border-color:color-mix(in srgb,var(--accent) 48%, transparent); }
-            input, textarea, select { width:100%; border:1px solid var(--line); border-radius:14px; padding:10px 12px; background:rgba(0,0,0,.12); color:var(--text); }
-            label { display:grid; gap:6px; color:var(--muted); } pre { white-space:pre-wrap; overflow:auto; max-height:420px; padding:14px; border-radius:16px; background:rgba(0,0,0,.18); border:1px solid var(--line); }
-            .toolbar { display:flex; flex-wrap:wrap; gap:10px; margin-top:10px; } .tiny { font-size:12px; color:var(--muted); } .danger { color:var(--danger); }
-            @media (max-width: 820px) { .grid, .masthead { grid-template-columns:1fr; display:grid; } }
+            \(WebDashboardBrand.css)
+            * { box-sizing: border-box; }
+            body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--font-body); }
+            main { width: min(1180px, calc(100% - 28px)); margin: auto; padding: 18px 0 42px; }
+            .masthead { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line); margin-bottom: 12px; }
+            .api-brand { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+            .api-glyph { display: block; width: 29px; height: 29px; }
+            h1, h2, h3 { margin: 0 0 7px; font-family: var(--font-display); letter-spacing: -.035em; }
+            h1 { margin: 0; font-size: 28px; line-height: 1.1; }
+            h2 { font-size: 19px; }
+            h3 { font-size: 16px; }
+            p { margin: 0; color: var(--muted); }
+            code, pre, input, textarea, select { font: 12px/1.45 var(--font-mono); }
+            .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+            .stack, .endpoint { display: grid; gap: 7px; }
+            .card { padding: 12px; min-width: 0; border: 1px solid var(--line); border-radius: var(--surface-radius); background: var(--surface); }
+            .endpoint { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 8px; overflow-wrap: anywhere; }
+            .method { padding: 3px 5px; width: max-content; border: 1px solid var(--line); border-radius: 4px; color: var(--accent-2); background: var(--well); font-weight: 700; }
+            .method.post { color: var(--accent); }
+            button, a.button { display: inline-flex; justify-content: center; align-items: center; gap: 6px; padding: 7px 9px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--selected); color: var(--accent); text-decoration: none; white-space: nowrap; font: inherit; font-weight: 650; cursor: pointer; }
+            button:hover, a.button:hover { border-color: var(--accent); }
+            :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+            input, textarea, select { width: 100%; padding: 7px 9px; border: 1px solid var(--line-strong); border-radius: var(--control-radius); background: var(--bg); color: var(--text); }
+            label { display: grid; gap: 4px; color: var(--muted); }
+            pre { white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; max-height: 420px; padding: 8px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--well); }
+            .toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+            .tiny { font-size: 12px; color: var(--muted); }
+            .danger { color: var(--danger); }
+            @media (max-width: 760px) { .grid, .masthead { grid-template-columns: 1fr; display: grid; } }
           </style>
         </head>
         <body>
           <main>
             <section class="masthead">
-              <div><h1>ShipHook API</h1><p>Authenticated agent API for build orchestration, repository recovery, status, logs, and safe file inspection.</p></div>
+              <div>
+                <div class="api-brand">\(WebDashboardBrand.glyph(cssClass: "api-glyph"))<h1>ShipHook API</h1></div>
+                <p>Authenticated agent API for build orchestration, repository recovery, status, logs, and safe file inspection.</p>
+              </div>
               <a class="button" href="/">Back to dashboard</a>
             </section>
             <div class="grid">
@@ -1159,6 +1395,14 @@ final class WebDashboardServer {
     }
 
     private func rootResponse(for request: HttpRequest) -> HttpResponse {
+        let inviteToken = request.queryParams.first(where: { $0.0 == "invite" })?.1
+        if let inviteToken,
+           let inviteUsername = securityController.usernameForPasswordSetupToken(inviteToken) {
+            return htmlResponse(
+                securityController.inviteAcceptancePageHTML(username: inviteUsername, token: inviteToken),
+                request: request
+            )
+        }
         if securityController.isAuthorized(request: request) {
             if securityController.requiresPasswordChange(request: request) {
                 return redirectResponse(to: "/security?force-password=1", request: request)
@@ -1178,14 +1422,6 @@ final class WebDashboardServer {
             )
         }
 
-        let inviteToken = request.queryParams.first(where: { $0.0 == "invite" })?.1
-        if let inviteToken,
-           let inviteUsername = securityController.usernameForPasswordSetupToken(inviteToken) {
-            return htmlResponse(
-                securityController.inviteAcceptancePageHTML(username: inviteUsername, token: inviteToken),
-                request: request
-            )
-        }
         return htmlResponse(
             securityController.loginPageHTML(passkeysAvailable: securityController.hasRegisteredPasskeys),
             request: request
@@ -1230,7 +1466,8 @@ final class WebDashboardServer {
             return redirectResponse(to: "/", request: request)
         }
         let forcePassword = request.queryParams.contains { $0.0 == "force-password" && $0.1 == "1" }
-        return htmlResponse(securityController.securityPageHTML(forcePassword: forcePassword, currentUsername: securityController.currentUsername(request: request) ?? ""), request: request)
+        let signInID = queryValue("developerSignIn", in: request).flatMap(UUID.init(uuidString:))
+        return htmlResponse(securityController.securityPageHTML(forcePassword: forcePassword, currentUsername: securityController.currentUsername(request: request) ?? "", developerSignInID: signInID), request: request)
     }
 
     private func handleAuthSetup(request: HttpRequest) -> HttpResponse {
@@ -1253,7 +1490,9 @@ final class WebDashboardServer {
             let payload = try decodePasswordLoginRequest(from: request)
             let result = try securityController.login(using: payload, request: request)
             if isURLEncodedForm(request) {
-                return redirectResponse(to: result.requiresPasswordChange == true ? "/security?force-password=1" : "/", request: request)
+                let signInID = queryValue("developerSignIn", in: request).flatMap(UUID.init(uuidString:))
+                let destinations = DeveloperSignInLinks(id: signInID)
+                return redirectResponse(to: result.requiresPasswordChange == true ? destinations.passwordChange : destinations.returnTo, request: request)
             }
             return jsonResponse(for: result, request: request)
         } catch let error as WebDashboardSecurityController.SecurityError {
@@ -1348,6 +1587,12 @@ final class WebDashboardServer {
     private func handleAPITokenCreate(request: HttpRequest) -> HttpResponse {
         do {
             let payload = try decodeRequest(WebDashboardAPITokenCreateRequest.self, from: request)
+            guard securityController.isAuthorized(request: request, requiringScope: "tokens") else {
+                return unauthorizedJSONResponse(request: request)
+            }
+            if let id = payload.repositoryID {
+                _ = try performDeveloper(.project(id, canPublish: false, canImportArchive: false))
+            }
             return jsonResponse(for: try securityController.createAPIToken(using: payload, request: request), request: request)
         } catch let error as WebDashboardSecurityController.SecurityError {
             return authErrorResponse(error, request: request)
@@ -1503,6 +1748,236 @@ final class WebDashboardServer {
             return unauthorizedJSONResponse(request: request)
         }
         return jsonResponse(for: currentSnapshot().repositories, request: request)
+    }
+
+
+    private enum DeveloperSignInAction { case start, startSetup, poll, cancel }
+
+    private func developerSignIn(request: HttpRequest, action: DeveloperSignInAction) -> HttpResponse {
+        do {
+            guard request.body.count <= 4096 else {
+                throw WebDashboardSecurityController.SecurityError.invalidInput("The sign-in request is too large.")
+            }
+            switch action {
+            case .start:
+                return jsonResponse(for: try securityController.beginDeveloperSignIn(), request: request)
+            case .startSetup:
+                let setup = try decodeRequest(DeveloperProjectSetup.self, from: request)
+                guard Self.validSetup(setup) else {
+                    throw WebDashboardSecurityController.SecurityError.invalidInput("Choose a GitHub checkout with a valid branch and Xcode scheme.")
+                }
+                return jsonResponse(for: try securityController.beginDeveloperSignIn(setup: setup), request: request)
+            case .poll:
+                let exchange = try decodeRequest(DeveloperSignInExchange.self, from: request)
+                return jsonResponse(for: try securityController.completeDeveloperSignIn(exchange, request: request), request: request)
+            case .cancel:
+                let exchange = try decodeRequest(DeveloperSignInExchange.self, from: request)
+                securityController.cancelDeveloperSignIn(exchange)
+                return jsonResponse(for: WebDashboardMessageResponse(ok: true, message: "Sign-in canceled."), request: request)
+            }
+        } catch let error as WebDashboardSecurityController.SecurityError {
+            return authErrorResponse(error, request: request)
+        } catch {
+            return errorResponse(message: error.localizedDescription, request: request)
+        }
+    }
+
+    private static func validSetup(_ setup: DeveloperProjectSetup) -> Bool {
+        setup.owner.range(of: #"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$"#, options: .regularExpression) != nil
+            && setup.repository.range(of: #"^[A-Za-z0-9_.-]{1,100}$"#, options: .regularExpression) != nil
+            && setup.repository != "." && setup.repository != ".."
+            && !setup.branch.isEmpty && setup.branch.utf8.count <= 255
+            && !setup.scheme.isEmpty && setup.scheme.utf8.count <= 255
+            && ![setup.owner, setup.repository, setup.branch, setup.scheme].contains(where: {
+                $0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+            })
+    }
+
+    private func developerSignInPage(request: HttpRequest) -> HttpResponse {
+        guard let value = queryValue("id", in: request), let id = UUID(uuidString: value),
+              securityController.isPendingDeveloperSignIn(id) else {
+            return htmlResponse(
+                securityController.developerSignInMessageHTML(title: "Sign-in request expired", detail: "Start a new sign-in from ShipHook Developer."),
+                statusCode: 404, reason: "Not Found", request: request
+            )
+        }
+        guard let username = securityController.developerBrowserUsername(request: request) else {
+            return htmlResponse(
+                securityController.loginPageHTML(passkeysAvailable: securityController.hasRegisteredPasskeys, developerSignInID: id),
+                request: request
+            )
+        }
+        if securityController.requiresPasswordChange(request: request) {
+            return redirectResponse(to: DeveloperSignInLinks(id: id).passwordChange, request: request)
+        }
+        if let setup = securityController.developerProjectSetup(id) {
+            let signing = currentSnapshot().global
+            return htmlResponse(
+                securityController.developerSetupApprovalHTML(id: id, username: username, setup: setup, signing: signing),
+                request: request,
+                extraHeaders: ["Referrer-Policy": "same-origin"]
+            )
+        }
+        let projects = currentSnapshot().repositories
+            .filter { $0.configuration.buildMode == .xcodeArchive }
+            .map { (id: $0.id, name: $0.name, slug: $0.runtime.slug) }
+        return htmlResponse(
+            securityController.developerSignInApprovalHTML(id: id, username: username, projects: projects),
+            request: request,
+            // A form navigation under no-referrer can send Origin: null.
+            extraHeaders: ["Referrer-Policy": "same-origin"]
+        )
+    }
+
+    private func approveDeveloperSignIn(request: HttpRequest) -> HttpResponse {
+        do {
+            guard request.body.count <= 4096, securityController.developerBrowserUsername(request: request) != nil else {
+                throw WebDashboardSecurityController.SecurityError.unauthorized
+            }
+            let form = request.parseUrlencodedForm()
+            guard let id = form.first(where: { $0.0 == "id" }).flatMap({ UUID(uuidString: $0.1) }) else {
+                throw WebDashboardSecurityController.SecurityError.invalidInput("Start a new sign-in in ShipHook Developer.")
+            }
+            let publish = form.contains { $0.0 == "publish" && $0.1 == "yes" }
+            let archive = form.contains { $0.0 == "archive" && $0.1 == "yes" }
+            let workingCopy = form.contains { $0.0 == "workingCopy" && $0.1 == "yes" }
+            if let setup = securityController.developerProjectSetup(id) {
+                let username = try securityController.reserveDeveloperSetup(id, request: request)
+                let identity = form.first(where: { $0.0 == "identity" })?.1
+                let profile = form.first(where: { $0.0 == "profile" })?.1
+                let sparkle = form.contains { $0.0 == "sparkle" && $0.1 == "yes" }
+                Task { @MainActor [self] in
+                    do {
+                        var project = try await projectSetupHandler(setup, identity, profile, sparkle)
+                        project.canPublish = publish
+                        project.canImportArchive = archive
+                        project.canRunWorkingCopy = workingCopy
+                        securityController.finishDeveloperSetup(id, username: username, result: .success(project))
+                    } catch {
+                        securityController.finishDeveloperSetup(id, username: username, result: .failure(error))
+                    }
+                }
+                return htmlResponse(
+                    securityController.developerSignInMessageHTML(title: "Setting up ShipHook project", detail: "Return to ShipHook Developer. The build Mac will clone the branch and verify the Xcode scheme."),
+                    request: request
+                )
+            }
+            guard let repositoryID = form.first(where: { $0.0 == "project" })?.1, !repositoryID.isEmpty,
+                  case let .project(project) = try performDeveloper(.project(repositoryID, canPublish: publish, canImportArchive: archive, canRunWorkingCopy: workingCopy)) else {
+                throw WebDashboardSecurityController.SecurityError.invalidInput("Choose a project to continue.")
+            }
+            try securityController.approveDeveloperSignIn(id, project: project, request: request)
+            return htmlResponse(
+                securityController.developerSignInMessageHTML(title: "ShipHook Developer connected", detail: "Return to the Mac app to continue."),
+                request: request
+            )
+        } catch {
+            return htmlResponse(
+                securityController.developerSignInMessageHTML(title: "Could not connect ShipHook Developer", detail: error.localizedDescription),
+                statusCode: 400, reason: "Bad Request", request: request
+            )
+        }
+    }
+
+    private enum DeveloperRoute { case project, list, submit, runWorkingCopy, stopWorkingCopy, log, download, beginArchive, archiveChunk, finishArchive, cancelArchive }
+
+    private func performDeveloper(_ command: DeveloperServerCommand) throws -> DeveloperServerResponse {
+        try DispatchQueue.main.sync {
+            try MainActor.assumeIsolated { try developerHandler(command) }
+        }
+    }
+
+    private func handleDeveloperRequest(_ request: HttpRequest, route: DeveloperRoute) -> HttpResponse {
+        guard let access = securityController.developerAccess(request: request) else {
+            return unauthorizedJSONResponse(request: request)
+        }
+        do {
+            let command: DeveloperServerCommand
+            switch route {
+            case .project:
+                command = .project(access.repositoryID, canPublish: access.canPublish, canImportArchive: access.canImportArchive,
+                                   canRunWorkingCopy: access.canRunWorkingCopy)
+            case .list:
+                command = .jobs(access.repositoryID, tokenID: access.tokenID)
+            case .submit:
+                guard request.body.count <= 8192 else { throw DeveloperJobError("The job request is too large.") }
+                let input = try decodeRequest(DeveloperJobRequest.self, from: request)
+                guard input.repositoryID == access.repositoryID, input.action != .workingCopy,
+                      input.action.isPrivateBuild || access.canPublish else {
+                    return unauthorizedJSONResponse(request: request)
+                }
+                command = .submit(input)
+            case .runWorkingCopy:
+                guard access.canRunWorkingCopy else { return unauthorizedJSONResponse(request: request) }
+                guard request.body.count <= DeveloperWorkingCopyBuild.maximumPatchBytes * 4 / 3 + 1024 else {
+                    throw DeveloperJobError("The working-copy patch exceeds 12 MiB.")
+                }
+                command = .runWorkingCopy(access.repositoryID, tokenID: access.tokenID, try decodeRequest(DeveloperWorkingCopyBuild.self, from: request))
+            case .stopWorkingCopy:
+                guard access.canRunWorkingCopy else { return unauthorizedJSONResponse(request: request) }
+                guard let value = queryValue("id", in: request), let id = UUID(uuidString: value) else {
+                    throw DeveloperJobError("A run ID is required.")
+                }
+                command = .stopWorkingCopy(access.repositoryID, tokenID: access.tokenID, id)
+            case .log, .download:
+                guard let value = queryValue("id", in: request), let id = UUID(uuidString: value) else {
+                    throw DeveloperJobError("A build job ID is required.")
+                }
+                command = .file(access.repositoryID, tokenID: access.tokenID, id, route == .log ? .log : .download)
+            case .beginArchive:
+                guard access.canImportArchive else { return unauthorizedJSONResponse(request: request) }
+                guard request.body.count <= 8192 else { throw DeveloperJobError("The archive request is too large.") }
+                command = .beginArchive(access.repositoryID, access.tokenID, try decodeRequest(DeveloperArchiveUpload.self, from: request))
+            case .archiveChunk, .finishArchive, .cancelArchive:
+                guard access.canImportArchive else { return unauthorizedJSONResponse(request: request) }
+                guard let value = queryValue("id", in: request), let id = UUID(uuidString: value) else {
+                    throw DeveloperJobError("An archive upload ID is required.")
+                }
+                switch route {
+                case .archiveChunk:
+                    guard let value = queryValue("offset", in: request), let offset = Int(value),
+                          offset >= 0, !request.body.isEmpty, request.body.count <= DeveloperArchiveUpload.chunkSize else {
+                        throw DeveloperJobError("The archive chunk is invalid.")
+                    }
+                    command = .archiveChunk(access.repositoryID, access.tokenID, id, offset, Data(request.body))
+                case .finishArchive: command = .finishArchive(access.repositoryID, access.tokenID, id)
+                default: command = .cancelArchive(access.repositoryID, access.tokenID, id)
+                }
+            }
+            switch try performDeveloper(command) {
+            case let .project(project): return jsonResponse(for: project, request: request)
+            case let .jobs(jobs): return jsonResponse(for: jobs, request: request)
+            case let .upload(id): return jsonResponse(for: id, request: request)
+            case let .offset(offset): return jsonResponse(for: offset, request: request)
+            case let .canceled(canceled): return jsonResponse(for: canceled, request: request)
+            case let .job(job):
+                securityController.recordAuditEvent(action: "developer.job.\(job.request.action.rawValue)", detail: "\(access.repositoryID) \(job.request.archiveName ?? job.request.commit) \(job.id)", request: request, username: access.username)
+                return jsonResponse(for: job, request: request)
+            case let .file(url):
+                guard let handle = try? FileHandle(forReadingFrom: url),
+                      let size = try? handle.seekToEnd() else { return .notFound }
+                if route == .log {
+                    defer { try? handle.close() }
+                    try handle.seek(toOffset: size > 128_000 ? size - 128_000 : 0)
+                    let data = try handle.read(upToCount: 128_000) ?? Data()
+                    return rawResponse(statusCode: 200, reason: "OK", body: data, contentType: "text/plain; charset=utf-8", request: request)
+                }
+                try handle.seek(toOffset: 0)
+                var headers = securityHeaders(for: request)
+                headers["Content-Type"] = "application/zip"
+                headers["Content-Length"] = "\(size)"
+                headers["Content-Disposition"] = "attachment; filename=ShipHook-Build.zip"
+                return .raw(200, "OK", headers, { writer in
+                    defer { try? handle.close() }
+                    while let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
+                        try writer.write(chunk)
+                    }
+                })
+            }
+        } catch {
+            let data = (try? JSONEncoder.webDashboard.encode(WebDashboardErrorResponse(ok: false, error: error.localizedDescription))) ?? Data()
+            return rawResponse(statusCode: 400, reason: "Bad Request", body: data, contentType: "application/json; charset=utf-8", request: request)
+        }
     }
 
     private func handleAPIRepository(request: HttpRequest) -> HttpResponse {
@@ -1843,14 +2318,16 @@ final class WebDashboardServer {
         _ html: String,
         statusCode: Int = 200,
         reason: String = "OK",
-        request: HttpRequest
+        request: HttpRequest,
+        extraHeaders: [String: String] = [:]
     ) -> HttpResponse {
         rawResponse(
             statusCode: statusCode,
             reason: reason,
             body: Data(html.utf8),
             contentType: "text/html; charset=utf-8",
-            request: request
+            request: request,
+            extraHeaders: extraHeaders
         )
     }
 
@@ -1873,6 +2350,9 @@ final class WebDashboardServer {
     private func redirectResponse(to location: String, request: HttpRequest) -> HttpResponse {
         var headers = securityHeaders(for: request)
         headers["Location"] = location
+        if let cookie = securityController.pendingCookieHeader(for: request) {
+            headers["Set-Cookie"] = cookie
+        }
         return .raw(303, "See Other", headers, nil)
     }
 
@@ -1910,8 +2390,8 @@ final class WebDashboardServer {
         ]
     }
 
-    private func bundleImageResponse(named name: String, ext: String, request: HttpRequest) -> HttpResponse {
-        guard let url = Bundle.main.url(forResource: name, withExtension: ext),
+    private func brandGlyphResponse(named name: String, request: HttpRequest) -> HttpResponse {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "WebBrand"),
               let data = try? Data(contentsOf: url) else {
             return .notFound
         }
@@ -1931,1666 +2411,594 @@ final class WebDashboardServer {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ShipHook Control Room</title>
+  \(WebDashboardBrand.favicon)
   <style>
+    \(WebDashboardBrand.css)
     :root {
-      color-scheme: light dark;
-      --bg: #101218;
-      --bg-2: #171a22;
-      --panel: rgba(19, 23, 31, 0.92);
-      --panel-2: rgba(25, 31, 42, 0.92);
-      --panel-3: rgba(14, 18, 26, 0.96);
-      --line: rgba(255,255,255,0.08);
-      --line-strong: rgba(255,255,255,0.18);
-      --text: #f3efe6;
-      --muted: #a7adbb;
-      --accent: #ff875b;
-      --accent-2: #4db8ff;
-      --accent-3: #ffe082;
-      --success: #52d49f;
-      --warning: #ffbe55;
-      --danger: #ff6d7a;
-      --shadow: 0 20px 60px rgba(0, 0, 0, 0.34);
-      --radius: 22px;
-      --radius-sm: 16px;
-      --font-body: "Avenir Next", "Segoe UI", sans-serif;
-      --font-display: "Iowan Old Style", "Palatino Linotype", serif;
-      --font-mono: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, monospace;
-    }
-    @media (prefers-color-scheme: light) {
-      :root {
-        --bg: #eef3f8;
-        --bg-2: #f7fafc;
-        --panel: rgba(255, 255, 255, 0.88);
-        --panel-2: rgba(252, 253, 255, 0.94);
-        --panel-3: rgba(244, 248, 252, 0.95);
-        --line: rgba(33, 49, 76, 0.10);
-        --line-strong: rgba(33, 49, 76, 0.20);
-        --text: #182233;
-        --muted: #66758b;
-        --accent: #d86a38;
-        --accent-2: #227bbd;
-        --accent-3: #936b10;
-        --success: #1f9f6e;
-        --warning: #b97b12;
-        --danger: #d14e5c;
-        --shadow: 0 18px 46px rgba(72, 95, 130, 0.14);
-      }
-      body {
-        background:
-          radial-gradient(circle at top left, rgba(216,106,56,0.14), transparent 28%),
-          radial-gradient(circle at 88% 10%, rgba(34,123,189,0.12), transparent 26%),
-          linear-gradient(180deg, #f7fafc 0%, #edf3f8 44%, #e7eef5 100%);
-      }
-      .summary-pill,
-      .badge,
-      .button,
-      .toggle,
-      input[type="text"],
-      input[type="number"],
-      input[type="password"],
-      textarea,
-      select,
-      .summary-row,
-      .item,
-      .log-panel,
-      .topnav,
-      .toast,
-      .modal-card,
-      .repo-subhead-icon,
-      .avatar {
-        border-color: rgba(33, 49, 76, 0.10);
-      }
-      .summary-pill,
-      .badge {
-        background: rgba(24, 34, 51, 0.04);
-        color: var(--text);
-      }
-      .summary-pill .muted,
-      .repo-meta,
-      .muted,
-      .tiny,
-      .panel h2,
-      .editor-section h3,
-      label.field,
-      .summary-row-label {
-        color: var(--muted);
-      }
-      .stack,
-      .repo-card,
-      .panel,
-      .editor-section,
-      .card,
-      .summary-row,
-      .item,
-      .modal-card {
-        background: rgba(255,255,255,0.78);
-      }
-      .hero {
-        background:
-          linear-gradient(135deg, rgba(216,106,56,0.12), rgba(34,123,189,0.05) 52%, rgba(147,107,16,0.06)),
-          rgba(255,255,255,0.90);
-      }
-      .hero::after {
-        background: linear-gradient(90deg, rgba(216,106,56,0), rgba(216,106,56,0.16), rgba(34,123,189,0));
-      }
-      .repo-card {
-        background:
-          linear-gradient(180deg, rgba(24,34,51,0.02), rgba(24,34,51,0)),
-          rgba(255,255,255,0.82);
-      }
-      .repo-card.active {
-        background:
-          linear-gradient(180deg, rgba(216,106,56,0.12), rgba(216,106,56,0.03)),
-          rgba(255,250,247,0.96);
-      }
-      .repo-icon {
-        border-color: rgba(33,49,76,0.10);
-        background: linear-gradient(135deg, rgba(216,106,56,0.18), rgba(34,123,189,0.16));
-      }
-      .button {
-        background: rgba(24, 34, 51, 0.04);
-      }
-      .button:hover {
-        border-color: rgba(33, 49, 76, 0.18);
-      }
-      .button.primary {
-        background: linear-gradient(135deg, rgba(216,106,56,0.18), rgba(216,106,56,0.08));
-        border-color: rgba(216,106,56,0.34);
-      }
-      .button.secondary {
-        background: linear-gradient(135deg, rgba(34,123,189,0.16), rgba(34,123,189,0.06));
-        border-color: rgba(34,123,189,0.30);
-      }
-      .button.warn {
-        background: linear-gradient(135deg, rgba(209,78,92,0.16), rgba(209,78,92,0.06));
-        border-color: rgba(209,78,92,0.28);
-      }
-      .workspace-sticky::before {
-        background: linear-gradient(180deg, rgba(247,250,252,0.88) 0%, rgba(240,245,250,0.74) 82%, rgba(240,245,250,0.45) 100%);
-        border-color: rgba(33,49,76,0.08);
-      }
-      .topnav {
-        background: rgba(255,255,255,0.64);
-        border-color: rgba(33,49,76,0.10);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,0.70);
-      }
-      .tab.active {
-        border-color: rgba(33,49,76,0.10);
-        background: rgba(24,34,51,0.06);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,0.78);
-      }
-      .log-panel {
-        background: rgba(244,248,252,0.95);
-      }
-      .toggle,
-      input[type="text"],
-      input[type="number"],
-      input[type="password"],
-      textarea,
-      select {
-        background: rgba(24,34,51,0.03);
-      }
-      .toast {
-        background: rgba(255,255,255,0.95);
-      }
-      .modal-backdrop {
-        background: rgba(232, 238, 245, 0.72);
-      }
+      --content-inset: clamp(16px, 2.25vw, 32px);
     }
     * { box-sizing: border-box; }
-    html, body { margin: 0; min-height: 100%; height: 100%; }
-    @property --shine-x {
-      syntax: '<percentage>';
-      inherits: false;
-      initial-value: -30%;
-    }
-    body {
-      font: 14px/1.45 var(--font-body);
-      color: var(--text);
-      background:
-        radial-gradient(circle at top left, rgba(255,135,91,0.16), transparent 28%),
-        radial-gradient(circle at 88% 10%, rgba(77,184,255,0.14), transparent 26%),
-        linear-gradient(180deg, #0e1015 0%, #161922 42%, #0f1218 100%);
-      letter-spacing: 0.01em;
-    }
-    @media (prefers-reduced-motion: no-preference) {
-      body { animation: ambient-shift 18s ease-in-out infinite alternate; }
-    }
+    html, body { margin: 0; height: 100%; overflow: hidden; }
+    body { font: 14px/1.5 var(--font-body); color: var(--text); background: var(--bg); }
     button, input, textarea, select { font: inherit; }
+    button, input, textarea, select { accent-color: var(--accent); }
     a { color: inherit; }
+    [hidden] { display: none !important; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    h1, h2, h3 { font-family: var(--font-display); }
     .shell {
-      max-width: 1680px;
-      margin: 0 auto;
-      padding: 28px;
-      height: 100vh;
-      overflow: hidden;
-    }
-    .hero, .panel, .card, .repo-card, .editor-section, .stack {
-      border: 1px solid var(--line);
-      background: var(--panel);
-      box-shadow: var(--shadow);
-    }
-    .hero {
-      position: relative;
-      overflow: hidden;
-      border-radius: 24px;
-      padding: 16px 18px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 14px;
-      background:
-        linear-gradient(135deg, rgba(255,135,91,0.14), rgba(77,184,255,0.05) 52%, rgba(255,224,130,0.06)),
-        var(--panel-2);
-    }
-    .hero::after {
-      content: "";
-      position: absolute;
-      inset: auto -8% -36% 34%;
-      height: 180px;
-      background: linear-gradient(90deg, rgba(255,135,91,0), rgba(255,135,91,0.25), rgba(77,184,255,0));
-      transform: rotate(-8deg);
-      filter: blur(18px);
-      pointer-events: none;
-      animation: hero-sheen 7s ease-in-out infinite alternate;
-    }
-    .hero-header {
-      display: flex;
-      justify-content: space-between;
-      gap: 24px;
-      align-items: flex-start;
-    }
-    .hero-brand {
-      display: inline-flex;
-      align-items: center;
-      gap: 12px;
-    }
-    .hero-glyph {
-      width: 34px;
-      height: 34px;
-      object-fit: contain;
-      flex: none;
-    }
-    .hero h1 {
-      margin: 0;
-      font: 600 32px/0.92 var(--font-display);
-      letter-spacing: -0.03em;
-      max-width: 10ch;
-    }
-    .hero-subtitle { display: none; }
-    .panel h2, .editor-section h3 {
-      margin: 0 0 12px;
-      font: 700 20px/1.1 var(--font-body);
-      letter-spacing: -0.02em;
-      color: var(--text);
-    }
-    .section-title {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      line-height: 1.1;
-      color: var(--text);
-    }
-    .section-title span {
-      color: var(--text);
-    }
-    .section-title .icon {
-      width: 18px;
-      height: 18px;
-      color: var(--muted);
-    }
-    .status-title {
-      display: inline-flex;
-      align-items: center;
-      gap: 10px;
-      font-size: 24px;
-      line-height: 1.05;
-    }
-    .status-title .icon {
-      width: 20px;
-      height: 20px;
-      color: var(--muted);
-      flex: none;
-      align-self: center;
-    }
-    .hero-stats {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-top: 0;
-      justify-content: flex-end;
-    }
-    .summary-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      min-height: 38px;
-      border-radius: 999px;
-      padding: 8px 12px;
-      background: rgba(255,255,255,0.04);
-      border: 1px solid rgba(255,255,255,0.08);
-      color: rgba(255,255,255,0.96);
-      font: 12px/1 var(--font-mono);
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-    }
-    .summary-pill .divider {
-      color: var(--muted);
-      opacity: 0.7;
-    }
-    button.summary-pill {
-      appearance: none;
-      -webkit-appearance: none;
-      cursor: pointer;
-      font: inherit;
-    }
-    .summary-pill .muted {
-      color: rgba(255,255,255,0.66);
-    }
-    .summary-pill.danger {
-      color: var(--danger);
-      border-color: rgba(255,109,122,0.34);
-      background: linear-gradient(135deg, rgba(255,109,122,0.18), rgba(255,109,122,0.06));
-    }
-    .summary-pill.danger .muted {
-      color: color-mix(in srgb, var(--danger) 74%, var(--muted));
-    }
-    .mobile-sidebar-toggle {
-      display: none;
-    }
-    .mobile-sidebar-overlay {
-      display: none;
+      max-width: 1760px;
+      height: 100dvh;
+      margin-inline: auto;
     }
     .main-grid {
       display: grid;
-      grid-template-columns: 372px minmax(0, 1fr);
-      gap: 18px;
-      align-items: stretch;
-      height: calc(100vh - 56px);
-    }
-    .stack {
-      border-radius: 24px;
-      padding: 18px;
-      background: rgba(16, 20, 28, 0.92);
+      grid-template-columns: clamp(248px, 22vw, 306px) minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);
       height: 100%;
-      overflow: clip;
-      display: flex;
-      flex-direction: column;
     }
-    main {
+    main { min-width: 0; min-height: 0; }
+    .workspace {
+      display: grid;
+      grid-template-rows: auto minmax(0, 1fr);
+      height: 100%;
       min-height: 0;
       overflow: hidden;
     }
-    .stack-header {
+    .workspace-sticky { min-width: 0; background: var(--bg); }
+    .pane-scroll {
+      min-height: 0;
+      overflow: auto;
+      overscroll-behavior: contain;
+      overflow-anchor: none;
+      scrollbar-gutter: stable;
+      padding: 6px var(--content-inset) 24px;
+    }
+    .tab-pane { min-width: 0; }
+    .hero {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 12px;
+      flex-wrap: wrap;
+      gap: 8px 18px;
+      min-height: 56px;
+      padding: 9px var(--content-inset);
+      border-bottom: 1px solid var(--line);
     }
+    .hero-header, .hero-brand, .hero-stats {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .hero-brand { flex: none; }
+    .hero h1 {
+      margin: 0;
+      font: 700 24px/1 var(--font-display);
+      letter-spacing: -.045em;
+    }
+    .hero-glyph, .developer-glyph { display: block; object-fit: contain; }
+    .hero-glyph { width: 25px; height: 25px; }
+    .developer-glyph { width: 19px; height: 19px; }
+    .hero-stats { flex-wrap: wrap; margin-left: auto; gap: 5px; }
+    .summary-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 7px;
+      font: 11px/1.25 var(--font-mono);
+      color: var(--text);
+      white-space: nowrap;
+    }
+    .summary-pill .divider { color: var(--line-strong); }
+    .summary-pill:not(button) + .summary-pill:not(button) { border-inline-start: 1px solid var(--line); }
+    button.summary-pill {
+      justify-content: center;
+      min-width: 34px;
+      min-height: 34px;
+      border: 1px solid var(--line);
+      border-radius: var(--control-radius);
+      background: var(--surface);
+      cursor: pointer;
+    }
+    button.summary-pill:hover { background: var(--selected); border-color: var(--line-strong); }
+    .summary-pill.danger { color: var(--danger); }
+    button.summary-pill.danger {
+      border-color: color-mix(in srgb, var(--danger) 32%, var(--line));
+      background: color-mix(in srgb, var(--danger) 9%, var(--surface));
+    }
+    .account-pill { padding: 3px; }
+
+    .stack {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+      background: var(--sidebar);
+      border-inline-end: 1px solid var(--line);
+    }
+    .stack-header, .stack-footer {
+      flex: none;
+      display: flex;
+      align-items: center;
+      padding: 9px 12px;
+      min-height: 56px;
+    }
+    .stack-header { justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--line); }
     .stack-header .title {
       display: inline-flex;
       align-items: center;
-      gap: 10px;
-      font: 600 22px/1 var(--font-display);
-      letter-spacing: -0.03em;
+      gap: 6px;
+      font: 700 17px/1.1 var(--font-display);
+      letter-spacing: -.03em;
     }
-    .stack-actions {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-left: auto;
-    }
+    .stack-header .title .icon { color: var(--muted); }
+    .stack-actions { margin-left: auto; }
+    .stack-footer { justify-content: center; border-top: 1px solid var(--line); }
     .repo-list {
-      display: grid;
-      gap: 10px;
-      align-content: start;
-      align-items: start;
-      grid-auto-rows: max-content;
       flex: 1 1 auto;
       min-height: 0;
       overflow: auto;
-      padding: 5px 10px 12px 5px;
-      margin: -5px -10px -12px -5px;
+      overscroll-behavior: contain;
+      scrollbar-gutter: stable;
     }
-    .stack-footer {
-      padding-top: 14px;
-      margin-top: 14px;
-      border-top: 1px solid rgba(255,255,255,0.08);
-      display: flex;
-      justify-content: center;
-    }
+    .repo-list > .empty { margin: 10px; }
     .repo-card {
-      position: relative;
-      border-radius: 18px;
-      padding: 8px 10px;
-      background:
-        linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0)),
-        rgba(17, 21, 30, 0.92);
-      cursor: pointer;
-      transition: transform 180ms cubic-bezier(.2,.9,.2,1), border-color 180ms ease, background 180ms ease, box-shadow 180ms ease;
-      min-width: 0;
+      display: block;
       width: 100%;
+      min-width: 0;
+      padding: 8px 11px 7px 9px;
+      border: 0;
+      border-block-end: 1px solid var(--line);
+      border-inline-start: 3px solid transparent;
+      background: transparent;
+      color: var(--text);
+      text-align: left;
+      cursor: pointer;
     }
-    .repo-card:hover { z-index: 2; transform: translateY(-2px) scale(1.012); border-color: var(--line-strong); box-shadow: 0 12px 34px rgba(0,0,0,0.18); }
-    .repo-card.active {
-      border-color: rgba(255,135,91,0.52);
-      background:
-        linear-gradient(180deg, rgba(255,135,91,0.16), rgba(255,135,91,0.04)),
-        rgba(24, 20, 20, 0.94);
-    }
-    .repo-head {
-      display: flex;
-      gap: 10px;
-      align-items: flex-start;
-      padding: 2px 2px 0;
-    }
-    .repo-icon {
-      width: 32px;
-      height: 32px;
-      border-radius: 10px;
-      background: linear-gradient(135deg, rgba(255,135,91,0.26), rgba(77,184,255,0.24));
-      border: 1px solid rgba(255,255,255,0.1);
-      object-fit: cover;
+    .repo-card:hover { background: var(--hover); }
+    .repo-card.active { background: var(--selected); border-inline-start-color: var(--accent); }
+    .repo-card:focus-visible { outline-offset: -3px; }
+    .repo-head { display: flex; align-items: center; gap: 8px; }
+    .repo-copy { display: grid; gap: 1px; min-width: 0; }
+    .repo-icon, .repo-subhead-icon {
       flex: none;
+      width: 30px;
+      height: 30px;
+      object-fit: cover;
+      border-radius: 7px;
+      background: var(--selected);
+      border: 1px solid var(--line);
     }
-    .repo-name {
-      margin: 0;
-      font-size: 14px;
-      line-height: 1.2;
-      font-weight: 700;
-    }
-    .repo-meta, .muted {
-      color: var(--muted);
-    }
-    .repo-meta {
-      font-size: 11px;
-      margin-top: 2px;
-      line-height: 1.25;
+    .repo-name, .repo-meta, .repo-subhead-copy strong, .repo-subhead-copy .tiny {
+      white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    .repo-status-row {
+    .repo-name { font: 700 14px/1.2 var(--font-display); }
+    .repo-meta { color: var(--muted); font-size: 11px; line-height: 1.25; min-width: 0; }
+    .repo-status-row { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+    .repo-status-row .repo-meta { flex: 1 1 auto; }
+    .repo-card .badge { max-width: 48%; min-width: 0; padding: 3px 5px; font-size: 10px; }
+    .repo-status-row .badge span:last-child { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .repo-card .badge.icon-only { justify-content: center; width: 21px; height: 21px; padding: 2px; }
+    .repo-card .badge.icon-only span:last-child { display: none; }
+
+    .repo-subhead {
       display: flex;
       align-items: center;
-      gap: 8px;
-      margin-top: 6px;
-      padding: 0 2px 2px;
+      justify-content: space-between;
+      gap: 10px 14px;
+      padding: 10px var(--content-inset) 6px;
       min-width: 0;
     }
-    .repo-card .badge {
-      padding: 4px 7px;
-      font-size: 10px;
+    .repo-subhead-main { display: flex; align-items: center; gap: 9px; min-width: 0; }
+    .repo-subhead-copy { display: grid; gap: 2px; min-width: 0; }
+    .repo-subhead-copy strong { font: 700 19px/1.15 var(--font-display); letter-spacing: -.035em; }
+    .repo-subhead-copy .tiny { line-height: 1.2; }
+    .repo-subhead-icon { width: 33px; height: 33px; }
+    .repo-subhead-actions { flex: none; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
+    .topnav, .settings-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      margin-inline: var(--content-inset);
+      border-bottom: 1px solid var(--line);
     }
-    .repo-status-row .repo-meta {
-      margin-top: 0;
-      min-width: 0;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      flex: 1 1 auto;
-    }
-    .repo-status-row .badge {
-      flex: 0 1 auto;
-      min-width: 0;
-      max-width: 48%;
-    }
-    .repo-card .badge.icon-only {
-      width: 24px;
-      height: 24px;
-      padding: 4px;
-      justify-content: center;
-      max-width: none;
-    }
-    .repo-card .badge.icon-only span:last-child {
-      display: none;
-    }
-    .repo-status-row .badge span:last-child {
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .badges, .toolbar, .row, .metrics, .inline-icon {
+    .tab, .settings-tab {
       display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 4px;
+      min-height: 36px;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      font-weight: 650;
+      font-size: 13px;
+      line-height: 1.15;
+      text-align: center;
+    }
+    .tab:hover, .settings-tab:hover { background: var(--hover); color: var(--text); }
+    .tab.active, .settings-tab.active { border-bottom-color: var(--accent); color: var(--accent); }
+    .tab:focus-visible, .settings-tab:focus-visible { outline-offset: -3px; }
+
+    .section-title, .status-title, .inline-icon {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      color: var(--text);
+    }
+    .section-title .icon, .status-title .icon { color: var(--muted); }
+    .section-title .developer-glyph { flex: none; }
+    .status-title { font: 700 22px/1.1 var(--font-display); letter-spacing: -.035em; }
+    .status-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .status-metadata {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px 14px;
+      margin-block: 12px 0;
+    }
+    .status-metadata > div { border-top: 1px solid var(--line); padding-top: 7px; min-width: 0; }
+    .status-metadata dt { color: var(--muted); font-size: 12px; }
+    .status-metadata dd { margin: 1px 0 0; font-weight: 650; overflow-wrap: anywhere; }
+    .panel {
+      min-width: 0;
+      padding: 12px 0 15px;
+    }
+    .panel + .panel { border-top: 1px solid var(--line); }
+    .panel p { margin: 6px 0 0; overflow-wrap: anywhere; }
+    .panel h2, .editor-section h3, .settings-card h2, .settings-card h3 {
+      margin: 0 0 9px;
+      font: 700 19px/1.18 var(--font-display);
+      letter-spacing: -.035em;
+    }
+    .panel-title, .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
       flex-wrap: wrap;
       gap: 8px;
-      align-items: center;
+      margin-bottom: 8px;
     }
-    .badges { margin-top: 10px; }
-    .badge {
-      display: inline-flex;
+    .panel-title h2, .section-header h3 { margin: 0; }
+    .grid, .field-grid, .summary-grid { display: grid; gap: 10px; }
+    .grid.two, .field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .field-grid.single, .settings-pane-grid.single { grid-template-columns: 1fr; }
+    .summary-grid { grid-template-columns: 1.1fr .9fr; }
+    .editor { display: grid; gap: 14px; }
+    .editor-section { padding: 12px 0 0; min-width: 0; border-top: 1px solid var(--line); }
+    .editor-section:first-child { border-top: 0; padding-top: 0; }
+    .card, .stage-list, .diagnosis-card, .github-profile-card {
+      border: 1px solid var(--line);
+      border-radius: var(--surface-radius);
+      padding: 11px 12px;
+      background: var(--surface);
+      min-width: 0;
+    }
+    .card strong { font-size: 18px; }
+    .progress { height: 6px; margin-top: 10px; border-radius: 4px; overflow: hidden; background: var(--hover); }
+    .progress > span { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
+    .stage-list, .diagnosis-list { display: grid; gap: 7px; margin-top: 9px; }
+    .stage-item { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 7px; color: var(--muted); font-size: 13px; }
+    .stage-item.current { color: var(--text); font-weight: 700; }
+    .diagnosis-card, .agent-unavailable {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      align-items: start;
+      gap: 8px;
+    }
+    .diagnosis-card { border-color: color-mix(in srgb, var(--warning) 35%, var(--line)); }
+    .diagnosis-card .icon { color: var(--warning); }
+    .diagnosis-card strong { display: block; }
+    .agent-unavailable { grid-template-columns: auto minmax(0, 1fr); }
+    .agent-unavailable-icon { color: var(--danger); padding-top: 4px; }
+    .agent-unavailable-icon .icon { width: 22px; height: 22px; }
+    .danger-text { color: var(--danger); }
+
+    .collection, .summary-list, .security-list, .audit-list { display: grid; }
+    .item, .summary-row, .security-row, .audit-row {
+      min-width: 0;
+      padding: 9px 0;
+      border-bottom: 1px solid var(--line);
+      overflow-wrap: anywhere;
+    }
+    .item:first-child, .summary-row:first-child, .security-row:first-child, .audit-row:first-child { border-top: 1px solid var(--line); }
+    .item h4 { margin: 0 0 2px; font-size: 14px; }
+    .item p { margin: 5px 0 0; color: var(--muted); }
+    .summary-row { display: grid; gap: 2px; }
+    .summary-row-label { color: var(--muted); font-size: 11px; font-weight: 650; }
+    .summary-row-value { overflow-wrap: anywhere; }
+    .log-panel {
+      min-height: 160px;
+      max-height: 260px;
+      overflow: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      padding: 10px;
+      border: 1px solid var(--line);
+      border-radius: var(--control-radius);
+      background: var(--well);
+      font: 12px/1.45 var(--font-mono);
+    }
+
+    .row, .toolbar, .badges, .metrics, .link-row, .avatar-row {
+      display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 6px;
-      border-radius: 999px;
-      padding: 5px 9px;
-      border: 1px solid rgba(255,255,255,0.08);
-      background: rgba(255,255,255,0.04);
-      color: var(--muted);
-      font: 11px/1 var(--font-mono);
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
     }
-    .icon {
-      width: 16px;
-      height: 16px;
-      flex: none;
-      display: inline-block;
-      vertical-align: middle;
-    }
+    .toolbar { margin-top: 10px; }
+    .badges, .link-row { margin-top: 7px; }
+    .icon { width: 15px; height: 15px; flex: none; display: inline-block; vertical-align: middle; }
     .icon svg {
+      display: block;
       width: 100%;
       height: 100%;
-      display: block;
       stroke: currentColor;
       fill: none;
       stroke-width: 1.8;
       stroke-linecap: round;
       stroke-linejoin: round;
     }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 6px;
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      background: var(--well);
+      color: var(--muted);
+      font: 11px/1.2 var(--font-mono);
+    }
+    .badge .icon { width: 12px; height: 12px; }
     .badge.success { color: var(--success); }
     .badge.warning { color: var(--warning); }
     .badge.danger { color: var(--danger); }
     .badge.live { color: var(--accent-2); }
-    .toolbar {
-      margin-top: 14px;
-      gap: 10px;
-    }
-    .button {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      border: 1px solid rgba(255,255,255,0.12);
-      background: rgba(255,255,255,0.04);
-      color: var(--text);
-      border-radius: 14px;
-      padding: 10px 14px;
-      cursor: pointer;
-      transition: transform 150ms cubic-bezier(.2,.9,.2,1), border-color 150ms ease, background 150ms ease, box-shadow 150ms ease;
-    }
-    .button:hover { transform: translateY(-1px); border-color: rgba(255,255,255,0.22); box-shadow: 0 10px 28px rgba(0,0,0,0.16); }
-    .button:active { transform: translateY(0) scale(0.985); }
-    .button.primary {
-      background: linear-gradient(135deg, rgba(255,135,91,0.28), rgba(255,135,91,0.12));
-      border-color: rgba(255,135,91,0.46);
-    }
-    .button.secondary {
-      background: linear-gradient(135deg, rgba(77,184,255,0.22), rgba(77,184,255,0.08));
-      border-color: rgba(77,184,255,0.42);
-    }
-    .button.warn {
-      background: linear-gradient(135deg, rgba(255,109,122,0.26), rgba(255,109,122,0.08));
-      border-color: rgba(255,109,122,0.42);
-    }
-    .panel {
-      border-radius: 24px;
-      padding: 22px;
-      background: rgba(16, 20, 28, 0.9);
-      min-width: 0;
-    }
-    .panel + .panel { margin-top: 18px; }
-    .workspace {
-      display: grid;
-      grid-template-rows: auto minmax(0, 1fr);
-      gap: 0;
-      height: 100%;
-      overflow: hidden;
-      padding-right: 6px;
-      align-content: start;
-      background: transparent;
-      overflow-anchor: none;
-    }
-    .workspace-sticky {
-      position: sticky;
-      top: 0;
-      z-index: 8;
-      align-self: start;
-      display: grid;
-      gap: 14px;
-      padding: 0 0 4px;
-      background: none;
-      border-bottom: none;
-      border-radius: 24px;
-      isolation: isolate;
-      overflow: hidden;
-      margin-bottom: 0;
-    }
-    .pane-scroll {
-      min-height: 0;
-      overflow: auto;
-      margin-top: -24px;
-      padding-top: 28px;
-      padding-right: 2px;
-      overflow-anchor: none;
-      position: relative;
-      z-index: 1;
-    }
-    .workspace-sticky::before {
-      content: "";
-      position: absolute;
-      inset: 0;
-      border-radius: inherit;
-      background: linear-gradient(180deg, rgba(16,20,28,0.82) 0%, rgba(16,20,28,0.7) 82%, rgba(16,20,28,0.38) 100%);
-      backdrop-filter: blur(14px);
-      border: 1px solid rgba(255,255,255,0.04);
-      pointer-events: none;
-      z-index: -1;
-    }
-    .topnav, .subnav {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      margin-bottom: 0;
-    }
-    .topnav {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 6px;
-      padding: 3px;
-      margin: 0 14px 0 19px;
-      margin-bottom: 20px;
-      border-radius: 16px;
-      background: rgba(8, 10, 15, 0.78);
-      border: 1px solid rgba(255,255,255,0.07);
-      box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
-      width: auto;
-      max-width: 100%;
-    }
-    .tab {
+    .badge input { margin: 0; }
+    .button, .mobile-sidebar-toggle {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 8px;
-      width: 100%;
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      border-radius: 9px;
-      padding: 7px 10px;
+      gap: 6px;
+      min-height: 34px;
+      padding: 6px 9px;
+      border: 1px solid var(--line);
+      border-radius: var(--control-radius);
+      background: var(--surface);
+      color: var(--text);
+      text-decoration: none;
+      white-space: nowrap;
       cursor: pointer;
-      font: 600 12px/1 var(--font-body);
-      letter-spacing: -0.01em;
-      transition: color 160ms ease, background 160ms ease, border-color 160ms ease, transform 160ms ease;
-    }
-    .tab:hover { transform: translateY(-1px); color: var(--text); }
-    .tab.active {
-      color: var(--text);
-      border-color: rgba(255,255,255,0.1);
-      background: rgba(255,255,255,0.09);
-      box-shadow: inset 0 1px 0 rgba(255,255,255,0.07);
-    }
-    body.nav-animating .tab-pane:not([hidden]) {
-      animation: tab-slide-in 260ms cubic-bezier(.2,.9,.2,1) both;
-    }
-    body.project-animating .repo-subhead-main,
-    body.project-animating .repo-subhead-actions {
-      animation: project-swap 300ms cubic-bezier(.2,.9,.2,1) both;
-    }
-    body.project-animating .tab-pane:not([hidden]) .panel,
-    body.project-animating .tab-pane:not([hidden]) .editor-section {
-      animation: project-panel-swap 340ms cubic-bezier(.2,.9,.2,1) both;
-    }
-    body.project-animating .repo-subhead-icon {
-      animation: icon-pop 360ms cubic-bezier(.2,.9,.2,1) both;
-    }
-    .tab-pane {
-      min-width: 0;
-      position: relative;
-      z-index: 1;
-      padding-top: 0;
-      scroll-margin-top: 24px;
-    }
-    .tab-pane[hidden] { display: none; }
-    body.settings-animating .settings-pane-grid,
-    body.settings-animating .settings-card:first-child {
-      animation: tab-slide-in 260ms cubic-bezier(.2,.9,.2,1) both;
-    }
-    .hero-brand {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      min-width: 0;
-    }
-    .hero-brand h1 {
-      margin: 0;
-      line-height: 0.95;
-    }
-    .hero-glyph {
-      width: 30px;
-      height: 30px;
-      flex: 0 0 auto;
-      display: block;
-      object-fit: contain;
-      filter: drop-shadow(0 8px 18px rgba(0,0,0,0.22));
-    }
-    .repo-subhead {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      min-width: 0;
-      padding: 2px 14px 0 19px;
-    }
-    .repo-subhead-main {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      min-width: 0;
-    }
-    .repo-subhead-actions {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-left: auto;
-    }
-    .repo-subhead-copy {
-      min-width: 0;
-      display: grid;
-      gap: 4px;
-    }
-    .repo-subhead-copy strong {
-      font: 600 20px/1.05 var(--font-display);
-      letter-spacing: -0.02em;
-      color: var(--text);
-    }
-    .repo-subhead-copy .tiny {
-      line-height: 1.2;
-    }
-    .repo-subhead-icon {
-      width: 38px;
-      height: 38px;
-      border-radius: 10px;
-      object-fit: cover;
-      flex: none;
-      background: rgba(255,255,255,0.05);
-    }
-    .panel-title {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-end;
-      gap: 16px;
-      margin-bottom: 18px;
-    }
-    .panel-title h2 {
-      margin: 0;
-      font: 600 24px/1.05 var(--font-display);
-      color: var(--text);
-      letter-spacing: -0.03em;
-    }
-    .grid {
-      display: grid;
-      gap: 12px;
-    }
-    .grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .card {
-      border-radius: 18px;
-      padding: 18px;
-      background: rgba(255,255,255,0.03);
-    }
-    .card strong {
-      display: block;
-      font-size: 21px;
-      margin-top: 6px;
-    }
-    .progress {
-      margin-top: 10px;
-      height: 9px;
-      border-radius: 999px;
-      overflow: hidden;
-      background: rgba(255,255,255,0.06);
-    }
-    .progress > span {
-      display: block;
-      height: 100%;
-      background: linear-gradient(90deg, var(--accent), var(--accent-2));
-      border-radius: inherit;
-    }
-    .stage-list {
-      display: grid;
-      gap: 10px;
-      margin-top: 12px;
-      padding: 12px;
-      border: 1px solid var(--line);
-      border-radius: var(--radius-sm);
-      background: rgba(255,255,255,0.035);
-    }
-    .stage-item {
-      display: grid;
-      grid-template-columns: 22px minmax(0, 1fr);
-      align-items: start;
-      gap: 8px;
-      color: var(--muted);
       font-size: 13px;
+      font-weight: 650;
+      line-height: 1.2;
+      transition: background-color 130ms ease, border-color 130ms ease;
     }
-    .stage-item.current {
-      color: var(--text);
-      font-weight: 700;
-    }
-    .stage-item .icon {
-      width: 18px;
-      height: 18px;
-      color: currentColor;
-      margin-top: 1px;
-    }
-    .diagnosis-list {
-      display: grid;
-      gap: 10px;
-      margin-top: 12px;
-    }
-    .diagnosis-card {
-      display: grid;
-      grid-template-columns: 22px minmax(0, 1fr) auto;
-      gap: 10px;
-      align-items: start;
-      padding: 12px;
-      border: 1px solid rgba(255,190,85,0.24);
-      border-radius: var(--radius-sm);
-      background: rgba(255,190,85,0.10);
-    }
-    .diagnosis-card .icon {
-      color: var(--warning);
-      width: 18px;
-      height: 18px;
-      margin-top: 2px;
-    }
-    .diagnosis-card strong {
-      display: block;
-      margin-bottom: 4px;
-    }
-    .danger-text {
-      color: var(--danger);
-    }
-    .agent-unavailable {
-      display: grid;
-      grid-template-columns: auto minmax(0, 1fr);
-      gap: 16px;
-      align-items: start;
-      border: 1px solid rgba(255,109,122,0.26);
-      background:
-        radial-gradient(circle at top left, rgba(255,109,122,0.18), transparent 34%),
-        rgba(16, 20, 28, 0.9);
-    }
-    .agent-unavailable-icon {
-      width: 44px;
-      height: 44px;
-      border-radius: 16px;
-      display: inline-grid;
-      place-items: center;
-      color: var(--danger);
-      background: rgba(255,109,122,0.12);
-      border: 1px solid rgba(255,109,122,0.24);
-    }
-    .agent-unavailable-icon .icon {
-      width: 22px;
-      height: 22px;
-    }
-    .agent-unavailable h2 {
-      margin: 0 0 6px;
-      font: 700 22px/1.1 var(--font-body);
-      letter-spacing: -0.03em;
-    }
-    .agent-unavailable p {
-      margin: 0;
-      color: var(--muted);
-      max-width: 780px;
-    }
-    .collection {
-      display: grid;
-      gap: 10px;
-    }
-    .summary-grid {
-      display: grid;
-      grid-template-columns: 1.1fr .9fr;
-      gap: 12px;
-    }
-    .item {
-      border-radius: 16px;
-      padding: 14px;
-      border: 1px solid rgba(255,255,255,0.06);
-      background: rgba(255,255,255,0.03);
-    }
-    .item h4 {
-      margin: 0 0 6px;
-      font-size: 14px;
-    }
-    .item p {
-      margin: 6px 0 0;
-      color: var(--muted);
-    }
-    .editor {
-      display: grid;
-      gap: 20px;
-    }
-    .section-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 14px;
-    }
-    .section-header h3 {
-      margin: 0;
-    }
-    .section-toggle {
-      padding: 8px 12px;
-      border-radius: 999px;
-      font: 600 12px/1 var(--font-body);
-    }
-    .summary-list {
-      display: grid;
-      gap: 10px;
-    }
-    .summary-row {
-      display: grid;
-      gap: 3px;
-      padding: 10px 12px;
-      border-radius: 14px;
-      background: rgba(255,255,255,0.03);
-      border: 1px solid rgba(255,255,255,0.05);
-    }
-    .summary-row-label {
-      font: 11px/1.1 var(--font-mono);
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: var(--muted);
-    }
-    .summary-row-value {
-      color: var(--text);
-      word-break: break-word;
-    }
-    .log-panel {
-      border-radius: 16px;
-      min-height: 190px;
-      max-height: 260px;
-      overflow: auto;
-      background: rgba(8, 10, 15, 0.72);
-      border: 1px solid rgba(255,255,255,0.06);
-      padding: 12px;
-      font: 12px/1.45 var(--font-mono);
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      word-break: break-word;
-      color: var(--text);
-      min-width: 0;
-    }
-    .avatar-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      min-width: 0;
-    }
-    .avatar {
-      width: 22px;
-      height: 22px;
-      border-radius: 999px;
-      overflow: hidden;
-      background: rgba(255,255,255,0.08);
-      flex: none;
-    }
-    .avatar.large { width: 44px; height: 44px; }
-    .avatar.mini { width: 24px; height: 24px; }
-    .avatar img {
-      width: 100%;
-      height: 100%;
-      display: block;
-      object-fit: cover;
-    }
-    .github-profile-card {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      padding: 12px;
-      border-radius: var(--radius-sm);
-      border: 1px solid var(--line);
-      background: rgba(255,255,255,0.04);
-      margin-top: 10px;
-    }
-    .github-repo-list {
-      display: grid;
-      gap: 8px;
-      margin-top: 12px;
-      max-height: 280px;
-      overflow: auto;
-      padding-right: 4px;
-    }
+    .button:hover, .mobile-sidebar-toggle:hover { background: var(--hover); border-color: var(--line-strong); }
+    .button.primary { color: var(--action-ink); background: var(--action); border-color: var(--action); }
+    .button.primary:hover { background: var(--action-hover); border-color: var(--action-hover); }
+    .button.secondary { color: var(--accent); background: var(--selected); }
+    .button.secondary:hover { border-color: var(--accent); }
+    .button.warn { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 38%, var(--line)); }
+    :is(button, input, textarea, select):disabled { opacity: .58; cursor: default; }
+    .section-toggle { min-height: 30px; }
+    .avatar { width: 22px; height: 22px; border-radius: 50%; overflow: hidden; background: var(--hover); flex: none; }
+    .avatar.large { width: 40px; height: 40px; }
+    .avatar.mini { width: 23px; height: 23px; }
+    .avatar img { width: 100%; height: 100%; display: block; object-fit: cover; }
+    .avatar-row a { text-decoration: none; }
+    .github-profile-card { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+    .github-repo-list { display: grid; gap: 4px; margin-top: 8px; max-height: 280px; overflow: auto; }
     .github-repo-option {
-      width: 100%;
       display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 12px;
-      padding: 12px;
-      border-radius: 14px;
+      gap: 7px;
+      width: 100%;
+      padding: 8px;
       border: 1px solid var(--line);
-      background: rgba(255,255,255,0.035);
+      border-radius: var(--control-radius);
+      background: var(--surface);
       color: var(--text);
       cursor: pointer;
       text-align: left;
-      transition: transform 160ms ease, background 160ms ease, border-color 160ms ease;
     }
-    .github-repo-option:hover {
-      transform: translateY(-1px);
-      border-color: var(--line-strong);
-    }
-    .github-repo-option.active {
-      border-color: rgba(255,135,91,0.46);
-      background: linear-gradient(135deg, rgba(255,135,91,0.16), rgba(77,184,255,0.08));
-    }
-    .avatar-row a,
-    .avatar-row span {
-      color: inherit;
-      text-decoration: none;
-    }
-    .status-card-head {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 8px;
-    }
-    .editor-section {
-      border-radius: 24px;
-      padding: 20px;
-      background: rgba(14, 18, 26, 0.94);
-      min-width: 0;
-    }
-    .editor-section h3 {
-      color: var(--accent-3);
-    }
-    .field-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 12px;
-    }
-    .field-grid.single { grid-template-columns: 1fr; }
-    label.field {
-      display: grid;
-      gap: 6px;
-      color: var(--muted);
-      font-size: 12px;
-      text-transform: uppercase;
-      letter-spacing: 0.1em;
-      font-family: var(--font-mono);
-    }
+    .github-repo-option:hover, .github-repo-option.active { border-color: var(--accent); background: var(--selected); }
+
+    label.field:not(.toggle) { display: grid; align-content: start; gap: 4px; min-width: 0; color: var(--muted); font-size: 12px; font-weight: 650; }
     input[type="text"], input[type="number"], input[type="password"], textarea, select {
       width: 100%;
-      border-radius: 14px;
-      border: 1px solid rgba(255,255,255,0.1);
-      background: rgba(255,255,255,0.04);
+      min-height: 36px;
+      padding: 7px 9px;
+      border: 1px solid var(--line-strong);
+      border-radius: var(--control-radius);
+      background: var(--surface);
       color: var(--text);
-      padding: 11px 12px;
-      min-height: 44px;
+      font-weight: 400;
     }
-    textarea {
-      min-height: 120px;
-      resize: vertical;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      line-height: 1.45;
-    }
+    textarea { min-height: 96px; resize: vertical; font: 12px/1.45 var(--font-mono); }
     .toggle {
       display: flex;
       align-items: center;
-      gap: 10px;
-      padding: 12px 14px;
-      min-height: 48px;
-      border-radius: 14px;
-      border: 1px solid rgba(255,255,255,0.08);
-      background: rgba(255,255,255,0.04);
+      gap: 7px;
+      padding: 6px 8px;
+      min-height: 36px;
+      border: 1px solid var(--line);
+      border-radius: var(--control-radius);
+      background: var(--surface);
       color: var(--text);
       font-size: 13px;
-      text-transform: none;
-      letter-spacing: 0;
-      font-family: var(--font-body);
     }
-    .toggle input { width: 18px; height: 18px; }
+    .toggle input { width: 16px; height: 16px; flex: none; }
+
+    .floating-save { position: fixed; right: 20px; bottom: 18px; z-index: 25; }
     .toast-region {
       position: fixed;
-      top: 20px;
-      right: 20px;
+      top: 12px;
+      right: 12px;
       z-index: 26;
       display: grid;
-      gap: 10px;
-      width: min(360px, calc(100vw - 32px));
+      gap: 6px;
+      width: min(360px, calc(100vw - 24px));
       pointer-events: none;
     }
     .toast {
-      border-radius: 16px;
-      padding: 13px 14px;
-      font-weight: 600;
-      border: 1px solid rgba(255,255,255,0.08);
-      background: rgba(18, 22, 30, 0.96);
-      box-shadow: 0 18px 40px rgba(0,0,0,0.32);
+      padding: 9px 11px;
+      border: 1px solid var(--line-strong);
+      border-radius: var(--surface-radius);
+      background: var(--surface);
+      box-shadow: var(--overlay-shadow);
+      font-weight: 650;
       pointer-events: auto;
-      animation: toast-in 180ms ease-out;
     }
-    .toast.ok { border-color: rgba(82,212,159,0.28); color: var(--success); }
-    .toast.error { border-color: rgba(255,109,122,0.36); color: var(--danger); }
-    @keyframes toast-in {
-      from { opacity: 0; transform: translateY(-8px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-    @keyframes ambient-shift {
-      from { background-position: 0% 0%, 100% 0%, 0% 0%; }
-      to { background-position: 6% 4%, 94% 7%, 0% 100%; }
-    }
-    @keyframes hero-sheen {
-      from { --shine-x: -30%; opacity: 0.65; }
-      to { --shine-x: 52%; opacity: 1; }
-    }
-    @keyframes panel-enter {
-      from { opacity: 0; transform: translateY(12px) scale(0.992); filter: blur(4px); }
-      to { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
-    }
-    @keyframes card-rise {
-      from { opacity: 0; transform: translateY(10px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-    @keyframes tab-slide-in {
-      from { opacity: 0; transform: translateY(10px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-    @keyframes project-swap {
-      from { opacity: 0; transform: translateX(-10px); filter: blur(5px); }
-      to { opacity: 1; transform: translateX(0); filter: blur(0); }
-    }
-    @keyframes project-panel-swap {
-      from { opacity: 0; transform: translateY(12px) scale(0.992); filter: blur(6px); }
-      to { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
-    }
-    @keyframes icon-pop {
-      0% { transform: scale(0.86) rotate(-3deg); filter: blur(3px); opacity: 0.5; }
-      65% { transform: scale(1.06) rotate(1deg); filter: blur(0); opacity: 1; }
-      100% { transform: scale(1) rotate(0); filter: blur(0); opacity: 1; }
-    }
-    @keyframes modal-backdrop-in {
-      from { opacity: 0; backdrop-filter: blur(0); }
-      to { opacity: 1; backdrop-filter: blur(8px); }
-    }
-    @keyframes modal-card-in {
-      from { opacity: 0; transform: translateY(16px) scale(0.975); filter: blur(8px); }
-      to { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after {
-        animation-duration: 1ms !important;
-        animation-iteration-count: 1 !important;
-        transition-duration: 1ms !important;
-        scroll-behavior: auto !important;
-      }
-    }
-    .floating-save {
-      position: fixed;
-      right: 28px;
-      bottom: 28px;
-      z-index: 25;
-    }
+    .toast.ok { color: var(--success); }
+    .toast.error { color: var(--danger); }
     .modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(7, 9, 13, 0.72);
-      backdrop-filter: blur(8px);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 24px;
-      z-index: 30;
-    }
-    body.modal-animating .modal-backdrop {
-      animation: modal-backdrop-in 240ms ease-out both;
+      z-index: 45;
+      display: grid;
+      place-items: center;
+      padding: 16px;
+      background: var(--scrim);
     }
     .modal-card {
+      display: flex;
+      flex-direction: column;
       width: min(920px, 100%);
-      max-height: calc(100vh - 48px);
-      overflow: auto;
-      border-radius: 24px;
+      max-height: calc(100dvh - 32px);
+      min-height: 0;
+      overflow: hidden;
+      border-radius: var(--surface-radius);
       border: 1px solid var(--line-strong);
-      background: rgba(16, 20, 28, 0.98);
-      box-shadow: 0 28px 70px rgba(0,0,0,0.44);
-      padding: 22px;
+      background: var(--bg);
+      box-shadow: var(--overlay-shadow);
     }
-    body.modal-animating .modal-card {
-      animation: modal-card-in 280ms cubic-bezier(.2,.9,.2,1) both;
-    }
-    .modal-card.settings-modal {
-      width: min(1180px, 100%);
-      padding: 20px 20px 22px;
-    }
-    .modal-title {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 18px;
-    }
-    .modal-title h2 {
-      margin: 0;
-      font: 600 30px/1 var(--font-display);
+    .modal-card.settings-modal { width: min(1110px, 100%); }
+    .modal-title { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; }
+    .modal-title h2 { margin: 0; font: 700 24px/1.15 var(--font-display); letter-spacing: -.04em; }
+    .modal-content { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 0 16px 16px; }
+    .release-guide {
+      position: fixed;
+      inset: 0;
+      width: min(540px, calc(100% - 24px));
+      max-height: calc(100dvh - 24px);
+      margin: auto;
+      padding: 0;
       color: var(--text);
-      letter-spacing: -0.03em;
     }
-    .settings-shell {
+    .release-guide:not([open]) { display: none; }
+    .release-guide::backdrop { background: var(--scrim); }
+    .release-guide-title { display: flex; align-items: center; gap: 8px; }
+    .release-guide-logo { display: block; width: 26px; height: 26px; object-fit: contain; }
+    .release-guide p { margin: 0; color: var(--muted); }
+    .release-guide ul { list-style: none; padding: 0; margin: 10px 0 0; }
+    .release-guide li {
       display: grid;
-      gap: 18px;
+      grid-template-columns: 40px minmax(0, 1fr);
+      align-items: start;
+      gap: 10px;
+      border-top: 1px solid var(--line);
+      padding: 8px 0;
     }
+    .release-guide-icons { display: flex; align-items: center; gap: 4px; color: var(--accent); padding-top: 3px; }
+    .release-guide-icons .icon { width: 16px; height: 16px; }
+    .release-guide-footer { flex: none; display: flex; justify-content: flex-end; padding: 9px 16px; border-top: 1px solid var(--line); }
     .settings-tabs {
-      display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
-      gap: 10px;
-      padding: 6px;
-      border-radius: 22px;
-      background: rgba(10, 13, 18, 0.78);
-      border: 1px solid rgba(255,255,255,0.07);
-      box-shadow: inset 0 1px 0 rgba(255,255,255,0.04);
-    }
-    .settings-tab {
-      display: grid;
-      justify-items: center;
-      gap: 8px;
-      padding: 14px 12px 12px;
-      border-radius: 16px;
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      cursor: pointer;
-      text-align: center;
-      font: 600 13px/1.1 var(--font-body);
-    }
-    .settings-tab .icon {
-      width: 18px;
-      height: 18px;
-    }
-    .settings-tab.active {
-      color: var(--text);
-      border-color: rgba(255,255,255,0.1);
-      background: rgba(255,255,255,0.09);
-      box-shadow: inset 0 1px 0 rgba(255,255,255,0.06);
-    }
-    .settings-pane-grid {
-      display: grid;
-      grid-template-columns: minmax(0, 1.2fr) minmax(320px, 0.8fr);
-      gap: 16px;
-      align-items: start;
-    }
-    .settings-pane-grid.single {
-      grid-template-columns: 1fr;
-    }
-    .settings-stack {
-      display: grid;
-      gap: 16px;
-    }
-    .settings-card {
-      border-radius: 22px;
-      padding: 20px;
-      background: rgba(14, 18, 26, 0.92);
-      border: 1px solid rgba(255,255,255,0.06);
-      box-shadow: inset 0 1px 0 rgba(255,255,255,0.02);
-    }
-    .settings-card .section-title {
-      margin-bottom: 16px;
-    }
-    .settings-card .toolbar {
-      margin-top: 16px;
-    }
-    .settings-note {
-      margin-top: 12px;
-      color: var(--muted);
-      font-size: 12px;
-      line-height: 1.5;
-    }
-    .security-list {
-      display: grid;
-      gap: 10px;
-    }
-    .security-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 14px;
-      padding: 12px 14px;
-      border-radius: 16px;
-      background: rgba(255,255,255,0.035);
-      border: 1px solid rgba(255,255,255,0.06);
-      min-width: 0;
-    }
-    .security-row.compact {
-      align-items: flex-start;
-    }
-    .security-row-main {
-      display: grid;
-      gap: 4px;
-      min-width: 0;
-    }
-    .security-row-main strong {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .security-row-actions {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      justify-content: flex-end;
       flex: none;
+      grid-template-columns: repeat(5, minmax(92px, 1fr));
+      overflow-x: auto;
+      margin: 0 16px 10px;
     }
-    .audit-card {
-      max-height: min(680px, calc(100vh - 260px));
-      overflow: auto;
-    }
-    .audit-list {
-      display: grid;
-      gap: 9px;
-    }
-    .audit-row {
-      display: grid;
-      grid-template-columns: 30px minmax(0, 1fr);
-      gap: 10px;
-      align-items: start;
-      padding: 10px 12px;
-      border-radius: 15px;
-      background: rgba(255,255,255,0.03);
-      border: 1px solid rgba(255,255,255,0.055);
-    }
-    .audit-icon {
-      width: 30px;
-      height: 30px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      border-radius: 10px;
-      background: rgba(255,255,255,0.05);
-      color: var(--muted);
-    }
-    .audit-copy {
-      display: grid;
-      gap: 4px;
-      min-width: 0;
-    }
-    .audit-line {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 10px;
-      min-width: 0;
-    }
-    .audit-line strong {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
+    .settings-pane-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(280px, .85fr); gap: 12px; align-items: start; }
+    .settings-stack { display: grid; gap: 12px; min-width: 0; }
+    .settings-card { padding: 10px 0 3px; min-width: 0; border-top: 1px solid var(--line); }
+    .settings-card:first-child { border-top: 0; }
+    .settings-note { margin-top: 8px; color: var(--muted); font-size: 12px; }
+    .security-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+    .security-row.compact { align-items: flex-start; }
+    .security-row-main, .audit-copy { display: grid; gap: 3px; min-width: 0; }
+    .security-row-main strong, .audit-line strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .security-row-actions { display: flex; flex-wrap: wrap; gap: 5px; justify-content: flex-end; }
+    .audit-card { max-height: min(680px, calc(100dvh - 190px)); overflow: auto; }
+    .audit-row { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 7px; }
+    .audit-icon { display: inline-grid; place-items: center; width: 20px; height: 20px; color: var(--muted); }
+    .audit-line { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; min-width: 0; }
     .invite-card {
       display: grid;
-      gap: 5px;
-      margin-top: 14px;
-      padding: 12px 14px;
-      border-radius: 16px;
-      background: rgba(77,184,255,0.08);
-      border: 1px solid rgba(77,184,255,0.20);
-      word-break: break-word;
+      gap: 4px;
+      margin-top: 9px;
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: var(--control-radius);
+      background: var(--selected);
+      overflow-wrap: anywhere;
     }
-    .invite-card a {
-      color: var(--accent-2);
-      text-decoration: none;
-    }
-    .dim { opacity: 0.68; }
-    .empty {
-      padding: 24px;
-      text-align: center;
-      color: var(--muted);
-      border: 1px dashed rgba(255,255,255,0.12);
-      border-radius: 18px;
-    }
-    .tiny {
-      font-size: 12px;
-      color: var(--muted);
-    }
-    .link-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      margin-top: 8px;
-    }
-    .link-row a {
-      color: var(--accent-2);
-      text-decoration: none;
-    }
-    .mono { font-family: var(--font-mono); }
-    @media (prefers-color-scheme: light) {
-      body {
-        background:
-          radial-gradient(circle at top left, rgba(216,106,56,0.14), transparent 28%),
-          radial-gradient(circle at 88% 10%, rgba(34,123,189,0.12), transparent 26%),
-          linear-gradient(180deg, #f7fafc 0%, #edf3f8 44%, #e7eef5 100%);
-      }
-      .hero,
-      .panel,
-      .card,
-      .repo-card,
-      .editor-section,
-      .stack,
-      .summary-row,
-      .item,
-      .modal-card {
-        border-color: rgba(33, 49, 76, 0.10);
-        box-shadow: var(--shadow);
-      }
-      .hero {
-        background:
-          linear-gradient(135deg, rgba(216,106,56,0.12), rgba(34,123,189,0.05) 52%, rgba(147,107,16,0.06)),
-          rgba(255,255,255,0.90);
-      }
-      .hero::after {
-        background: linear-gradient(90deg, rgba(216,106,56,0), rgba(216,106,56,0.16), rgba(34,123,189,0));
-      }
-      .summary-pill {
-        background: rgba(24,34,51,0.04);
-        border-color: rgba(33,49,76,0.10);
-        color: var(--text);
-      }
-      .summary-pill .muted {
-        color: var(--muted);
-      }
-      .stack {
-        background: rgba(255,255,255,0.78);
-      }
-      .stack-footer {
-        border-top-color: rgba(33,49,76,0.10);
-      }
-      .repo-card {
-        background:
-          linear-gradient(180deg, rgba(24,34,51,0.02), rgba(24,34,51,0)),
-          rgba(255,255,255,0.82);
-      }
-      .repo-card.active {
-        border-color: rgba(216,106,56,0.34);
-        background:
-          linear-gradient(180deg, rgba(216,106,56,0.12), rgba(216,106,56,0.03)),
-          rgba(255,250,247,0.96);
-      }
-      .repo-icon,
-      .repo-subhead-icon {
-        border-color: rgba(33,49,76,0.10);
-        background: linear-gradient(135deg, rgba(216,106,56,0.18), rgba(34,123,189,0.16));
-      }
-      .repo-subhead-icon,
-      .avatar {
-        background-color: rgba(24,34,51,0.06);
-      }
-      .badge {
-        background: rgba(24,34,51,0.04);
-        border-color: rgba(33,49,76,0.10);
-        color: var(--muted);
-      }
-      .button {
-        background: rgba(24,34,51,0.04);
-        border-color: rgba(33,49,76,0.12);
-      }
-      .button:hover {
-        border-color: rgba(33,49,76,0.18);
-      }
-      .button.primary {
-        background: linear-gradient(135deg, rgba(216,106,56,0.18), rgba(216,106,56,0.08));
-        border-color: rgba(216,106,56,0.34);
-      }
-      .button.secondary {
-        background: linear-gradient(135deg, rgba(34,123,189,0.16), rgba(34,123,189,0.06));
-        border-color: rgba(34,123,189,0.30);
-      }
-      .button.warn {
-        background: linear-gradient(135deg, rgba(209,78,92,0.16), rgba(209,78,92,0.06));
-        border-color: rgba(209,78,92,0.28);
-      }
-      .workspace-sticky::before {
-        background: linear-gradient(180deg, rgba(247,250,252,0.88) 0%, rgba(240,245,250,0.74) 82%, rgba(240,245,250,0.45) 100%);
-        border-color: rgba(33,49,76,0.08);
-      }
-      .topnav {
-        background: rgba(255,255,255,0.64);
-        border-color: rgba(33,49,76,0.10);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,0.70);
-      }
-      .settings-tabs {
-        background: rgba(255,255,255,0.72);
-        border-color: rgba(33,49,76,0.10);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,0.78);
-      }
-      .tab.active {
-        border-color: rgba(33,49,76,0.10);
-        background: rgba(24,34,51,0.06);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,0.78);
-      }
-      .settings-tab.active {
-        border-color: rgba(33,49,76,0.10);
-        background: rgba(24,34,51,0.06);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,0.78);
-      }
-      .card,
-      .item,
-      .summary-row {
-        background: rgba(255,255,255,0.72);
-        border-color: rgba(33,49,76,0.08);
-      }
-      .panel,
-      .editor-section,
-      .stack,
-      .settings-card,
-      .security-row,
-      .audit-row {
-        background: rgba(255,255,255,0.80);
-      }
-      .agent-unavailable {
-        background:
-          radial-gradient(circle at top left, rgba(209,78,92,0.13), transparent 34%),
-          rgba(255,255,255,0.86);
-        border-color: rgba(209,78,92,0.22);
-      }
-      .agent-unavailable-icon {
-        background: rgba(209,78,92,0.10);
-        border-color: rgba(209,78,92,0.20);
-      }
-      .audit-icon {
-        background: rgba(24,34,51,0.05);
-      }
-      .invite-card {
-        background: rgba(34,123,189,0.08);
-        border-color: rgba(34,123,189,0.18);
-      }
-      .progress {
-        background: rgba(24,34,51,0.08);
-      }
-      .editor-section {
-        background: rgba(244,248,252,0.95);
-      }
-      .editor-section h3,
-      .modal-title h2 {
-        color: var(--text);
-      }
-      .log-panel {
-        background: rgba(244,248,252,0.95);
-        border-color: rgba(33,49,76,0.08);
-      }
-      .section-title .icon,
-      .status-title .icon {
-        color: var(--muted);
-      }
-      .avatar {
-        background: rgba(24,34,51,0.08);
-      }
-      input[type="text"],
-      input[type="number"],
-      input[type="password"],
-      textarea,
-      select,
-      .toggle {
-        background: rgba(24,34,51,0.03);
-        border-color: rgba(33,49,76,0.10);
-      }
-      .toast {
-        background: rgba(255,255,255,0.95);
-        border-color: rgba(33,49,76,0.10);
-      }
-      .modal-backdrop {
-        background: rgba(232,238,245,0.72);
-      }
-      .modal-card {
-        background: rgba(255,255,255,0.94);
-      }
-      .empty {
-        border-color: rgba(33,49,76,0.16);
-        background: rgba(255,255,255,0.48);
-      }
-    }
-    @media (max-width: 1440px) {
-      .main-grid { grid-template-columns: 344px minmax(0, 1fr); }
-      .settings-pane-grid {
-        grid-template-columns: 1fr;
-      }
-    }
+    .invite-card a, .link-row a { color: var(--accent-2); text-underline-offset: 3px; }
+    .dim { opacity: .68; }
+    .empty { padding: 15px 10px; text-align: center; color: var(--muted); border: 1px dashed var(--line-strong); border-radius: var(--control-radius); }
+    .muted, .tiny { color: var(--muted); }
+    .tiny { font-size: 12px; }
+    .mono { font-family: var(--font-mono); overflow-wrap: anywhere; }
+
+    .mobile-sidebar-toggle, .mobile-sidebar-overlay { display: none; }
     @media (max-width: 1040px) {
-      .masthead, .grid.two, .grid.three, .field-grid, .summary-grid, .hero-stats { grid-template-columns: 1fr; }
-      .shell { padding: 16px; }
-      .shell { height: auto; overflow: visible; }
-      .main-grid { display: block; height: auto; }
-      .workspace { overflow: visible; }
-      .pane-scroll { overflow: visible; padding-top: 12px; }
-      .settings-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .workspace-sticky {
-        position: sticky;
-        top: 12px;
-        z-index: 12;
-        background: none;
-        padding-bottom: 0;
-        border-bottom: none;
-      }
-      .topnav { margin: 0 0 20px; width: 100%; }
+      .main-grid { grid-template-columns: minmax(0, 1fr); }
+      .settings-pane-grid { grid-template-columns: 1fr; }
       .stack {
         position: fixed;
-        top: 16px;
-        left: 16px;
-        bottom: 16px;
-        width: min(344px, calc(100vw - 56px));
-        max-height: none;
         z-index: 40;
-        transform: translateX(calc(-100% - 18px));
-        transition: transform 180ms ease;
-        box-shadow: 0 28px 70px rgba(0,0,0,0.44);
+        top: 0;
+        bottom: 0;
+        left: 0;
+        width: min(320px, calc(100vw - 45px));
+        transform: translateX(-100%);
+        visibility: hidden;
+        transition: transform 150ms ease, visibility 150ms;
+        box-shadow: var(--overlay-shadow);
       }
-      body.sidebar-open .stack {
-        transform: translateX(0);
-      }
-      .mobile-sidebar-overlay {
-        display: block;
-        position: fixed;
-        inset: 0;
-        background: rgba(7, 9, 13, 0);
-        backdrop-filter: none;
-        opacity: 0;
-        pointer-events: none;
-        transition: opacity 180ms ease, background 180ms ease, backdrop-filter 180ms ease;
-        z-index: 35;
-      }
-      body.sidebar-open .mobile-sidebar-overlay {
-        background: rgba(7, 9, 13, 0.48);
-        backdrop-filter: blur(4px);
-        opacity: 1;
-        pointer-events: auto;
-      }
-      .mobile-sidebar-toggle {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        gap: 8px;
-        border: 1px solid rgba(255,255,255,0.10);
-        background: rgba(255,255,255,0.05);
-        color: var(--text);
-        border-radius: 14px;
-        padding: 10px 12px;
-      }
-      .hero-header { flex-direction: column; }
-      .hero { display: grid; justify-content: stretch; gap: 10px; }
-      .hero-header {
-        flex-direction: row;
-        align-items: center;
-      }
-      .hero h1 { font-size: 34px; }
-      .hero-stats { justify-content: flex-start; }
-      .repo-subhead {
-        padding-left: 14px;
-        padding-right: 14px;
-      }
-      .repo-subhead-actions {
-        flex-wrap: wrap;
-        justify-content: flex-end;
-      }
-      .floating-save {
-        right: 16px;
-        bottom: 16px;
-      }
-      .toast-region {
-        top: 12px;
-        right: 12px;
-      }
+      body.sidebar-open .stack { visibility: visible; transform: translateX(0); }
+      .mobile-sidebar-overlay { position: fixed; z-index: 35; inset: 0; background: var(--scrim); }
+      body.sidebar-open .mobile-sidebar-overlay { display: block; }
+      .mobile-sidebar-toggle { display: inline-flex; }
+    }
+    @media (max-width: 620px) {
+      :root { --content-inset: 12px; }
+      .hero { padding-block: 7px; }
+      .hero-header { flex: 1 1 auto; }
+      .hero h1 { font-size: 21px; }
+      .hero-stats { gap: 4px; margin-left: 0; }
+      .hero-stats .summary-pill { padding-inline: 5px; }
+      .repo-subhead { flex-wrap: wrap; gap: 7px; }
+      .repo-subhead-main { flex: 1 1 140px; }
+      .repo-subhead-actions { margin-left: auto; }
+      .tab, .settings-tab { font-size: 12px; min-height: 39px; }
+      .topnav .icon { display: none; }
+      .tab { gap: 4px; }
+      .grid.two, .grid.three, .field-grid, .summary-grid { grid-template-columns: 1fr; }
+      .status-metadata { gap: 6px; }
+      .modal-backdrop { padding: 8px; }
+      .modal-card { max-height: calc(100dvh - 16px); }
+      .settings-tabs { grid-template-columns: repeat(5, minmax(62px, 1fr)); margin-inline: 10px; }
+      .settings-tab { flex-direction: column; gap: 3px; padding-inline: 2px; font-size: 11px; }
+      .settings-tab .icon { width: 13px; height: 13px; }
+      .modal-title, .modal-content { padding-inline: 10px; }
+      .modal-title h2 { font-size: 21px; }
+      .diagnosis-card { grid-template-columns: auto minmax(0, 1fr); }
+      .diagnosis-card .button { grid-column: 2; justify-self: start; }
+    }
+    @media (max-height: 500px) {
+      .hero { min-height: 0; padding-block: 4px; }
+      .repo-subhead { padding-block: 5px; }
+      .hero .summary-pill:not(button):not(.danger), .repo-subhead-copy .tiny { display: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0s !important; }
     }
   </style>
 </head>
@@ -3617,12 +3025,9 @@ final class WebDashboardServer {
             <section class="masthead">
               <div class="hero">
                 <div class="hero-header">
-                  <button class="mobile-sidebar-toggle" type="button" data-action="open-sidebar"><span class="icon"><svg viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4H20v16H6.5A2.5 2.5 0 0 0 4 22z"/><path d="M8 8h8"/><path d="M8 12h8"/></svg></span><span>Repositories</span></button>
+                  <button class="mobile-sidebar-toggle" type="button" data-action="open-sidebar" aria-controls="repo-sidebar" aria-expanded="false"><span class="icon"><svg viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4H20v16H6.5A2.5 2.5 0 0 0 4 22z"/><path d="M8 8h8"/><path d="M8 12h8"/></svg></span><span>Repositories</span></button>
                   <div class="hero-brand">
-                    <picture>
-                      <source media="(prefers-color-scheme: dark)" srcset="/assets/glyph-dark.png">
-                      <img class="hero-glyph" src="/assets/glyph-light.png" alt="">
-                    </picture>
+                    \(WebDashboardBrand.glyph(cssClass: "hero-glyph"))
                     <h1>ShipHook</h1>
                   </div>
                 </div>
@@ -3630,7 +3035,7 @@ final class WebDashboardServer {
               </div>
             </section>
             <div id="repo-subhead" class="repo-subhead"></div>
-            <div class="topnav" id="top-nav"></div>
+            <nav class="topnav" id="top-nav" aria-label="Repository views"></nav>
           </div>
           <div class="pane-scroll">
             <section class="tab-pane" id="pane-status"></section>
@@ -3644,8 +3049,50 @@ final class WebDashboardServer {
   <div id="toast-root" class="toast-region"></div>
   <div id="floating-save-root"></div>
   <div id="modal-root"></div>
+  <dialog class="modal-card release-guide" id="release-guide" data-version="2.0" aria-labelledby="release-guide-title" aria-describedby="release-guide-intro">
+    <div class="modal-title">
+      <div class="release-guide-title">
+        \(WebDashboardBrand.glyph(cssClass: "release-guide-logo"))
+        <h2 id="release-guide-title">What’s new in ShipHook&nbsp;2.0</h2>
+      </div>
+      <form method="dialog">
+        <button class="button" type="submit" aria-label="Close what’s new" data-guide-icon="close"></button>
+      </form>
+    </div>
+    <div class="modal-content">
+      <p id="release-guide-intro">The dashboard uses the website’s typography, flatter rows, and tighter spacing.</p>
+      <ul>
+        <li>
+          <span class="release-guide-icons" aria-hidden="true" data-guide-icon="repos"></span>
+          <div><strong>Repositories</strong><p>Pick a project in the sidebar. On small screens, tap Repositories in the header.</p></div>
+        </li>
+        <li>
+          <span class="release-guide-icons" aria-hidden="true"><span data-guide-icon="activity"></span><span data-guide-icon="history"></span></span>
+          <div><strong>Repository tabs</strong><p>Status, Builds &amp; Releases, and Configuration stay visible as you scroll.</p></div>
+        </li>
+        <li>
+          <span class="release-guide-icons" aria-hidden="true"><span data-guide-icon="user"></span><span data-guide-icon="gear"></span></span>
+          <div><strong>Account and Settings</strong><p>The account icon manages access. The gear opens server settings.</p></div>
+        </li>
+        <li>
+          <span class="release-guide-icons" aria-hidden="true">\(WebDashboardBrand.glyph(cssClass: "developer-glyph", developer: true))</span>
+          <div><strong>ShipHook Developer</strong><p>The dashed hook marks Developer access under Account &amp; Security.</p></div>
+        </li>
+      </ul>
+    </div>
+    <form class="release-guide-footer" method="dialog">
+      <button class="button primary" type="submit" autofocus>Got it</button>
+    </form>
+  </dialog>
 
   <script>
+    const releaseGuide = document.getElementById('release-guide');
+    const releaseGuideKey = `shiphook.web-guide.${releaseGuide.dataset.version}`;
+    const releaseGuideStores = ['localStorage', 'sessionStorage'];
+    let releaseGuideChecked = false;
+
+    releaseGuide.addEventListener('close', () => document.querySelector('#top-nav .active')?.focus());
+
     const state = {
       snapshot: null,
       draftConfig: null,
@@ -3758,6 +3205,7 @@ final class WebDashboardServer {
       fallbackRepo: '',
       fallbackBranch: 'main',
       selectedScheme: '',
+      bundleIdentifierOverride: '',
       githubCloneURL: ''
     };
 
@@ -3768,7 +3216,11 @@ final class WebDashboardServer {
       githubToken: '',
       apiTokenName: 'automation',
       apiTokenScopes: ['status', 'files', 'build'],
-      apiTokenExpiresInDays: ''
+      apiTokenExpiresInDays: '',
+      developerTokenName: '',
+      developerRepositoryID: '',
+      developerCanPublish: false,
+      developerCanImportArchive: false
     };
 
     async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
@@ -3968,6 +3420,7 @@ final class WebDashboardServer {
 
     function render() {
       document.body.classList.toggle('sidebar-open', !!state.mobileSidebarOpen);
+      document.querySelector('.mobile-sidebar-toggle').setAttribute('aria-expanded', String(!!state.mobileSidebarOpen));
       if (state.agentUnavailable && !state.snapshot) {
         renderUnavailableLayout();
         wireActionButtons();
@@ -3984,6 +3437,29 @@ final class WebDashboardServer {
       renderFloatingSave();
       renderModal();
       wireActionButtons();
+      showReleaseGuideIfNeeded();
+    }
+
+    function showReleaseGuideIfNeeded() {
+      if (releaseGuideChecked || !state.snapshot || state.agentUnavailable ||
+          state.settingsModalOpen || state.addRepoWizardOpen || state.explorerModal) return;
+      releaseGuideChecked = true;
+      if (typeof releaseGuide.showModal !== 'function') return;
+      for (const store of releaseGuideStores) {
+        try {
+          if (window[store].getItem(releaseGuideKey) === 'seen') return;
+        } catch {} // Storage can be disabled for this browser context.
+      }
+      for (const marker of releaseGuide.querySelectorAll('[data-guide-icon]')) {
+        marker.innerHTML = icon(marker.dataset.guideIcon);
+      }
+      releaseGuide.showModal();
+      for (const store of releaseGuideStores) {
+        try {
+          window[store].setItem(releaseGuideKey, 'seen');
+          break;
+        } catch {} // Use the next store when available.
+      }
     }
 
     function renderUnavailableLayout() {
@@ -3995,21 +3471,6 @@ final class WebDashboardServer {
       renderAgentUnavailablePane();
       renderFloatingSave();
       renderModal();
-    }
-
-    function animateNavigation(kind) {
-      const className = kind === 'settings'
-        ? 'settings-animating'
-        : kind === 'project'
-          ? 'project-animating'
-          : kind === 'modal'
-            ? 'modal-animating'
-            : 'nav-animating';
-      document.body.classList.remove(className);
-      // Force a style flush so repeat clicks restart the transition cleanly.
-      void document.body.offsetWidth;
-      document.body.classList.add(className);
-      window.setTimeout(() => document.body.classList.remove(className), kind === 'modal' ? 420 : 340);
     }
 
     function resetWorkspaceScroll() {
@@ -4026,7 +3487,6 @@ final class WebDashboardServer {
       state.settingsPane = pane || state.settingsPane || 'general';
       state.addRepoWizardOpen = false;
       state.explorerModal = null;
-      animateNavigation('modal');
       render();
       if (state.settingsPane === 'account' && !state.securityState && !state.securityLoading) {
         fetchSecurityState()
@@ -4042,7 +3502,6 @@ final class WebDashboardServer {
       state.explorerModal = kind;
       state.settingsModalOpen = false;
       state.addRepoWizardOpen = false;
-      animateNavigation('modal');
       render();
     }
 
@@ -4153,25 +3612,31 @@ final class WebDashboardServer {
         return;
       }
 
+      const focused = node.contains(document.activeElement) ? document.activeElement.dataset.selectRepo : null;
+      const scrollTop = node.scrollTop;
       node.innerHTML = repositories.map(repo => {
-        const active = repo.id === state.selectedRepoId ? 'active' : '';
-        const icon = repo.iconDataURL ? `<img class="repo-icon" src="${repo.iconDataURL}" alt="">` : '<div class="repo-icon"></div>';
+        const active = repo.id === state.selectedRepoId;
+        const icon = repo.iconDataURL ? `<img class="repo-icon" src="${escapeHtmlAttr(repo.iconDataURL)}" alt="">` : '<span class="repo-icon"></span>';
         return `
-          <article class="repo-card ${active}" data-select-repo="${repo.id}">
-            <div class="repo-head">
+          <button type="button" class="repo-card ${active ? 'active' : ''}" data-select-repo="${escapeHtmlAttr(repo.id)}" ${active ? 'aria-current="true"' : ''}>
+            <span class="repo-head">
               ${icon}
-              <div style="min-width: 0;">
-                <h3 class="repo-name">${escapeHtml(repo.name || repo.id)}</h3>
-                <div class="repo-meta">${escapeHtml(repo.runtime.slug)} @ ${escapeHtml(repo.runtime.branch)}</div>
-              </div>
-            </div>
-            <div class="repo-status-row">
+              <span class="repo-copy">
+                <span class="repo-name">${escapeHtml(repo.name || repo.id)}</span>
+                <span class="repo-meta">${escapeHtml(repo.runtime.slug)} @ ${escapeHtml(repo.runtime.branch)}</span>
+              </span>
+            </span>
+            <span class="repo-status-row">
               ${repoStatusBadge(repo)}
-              <div class="repo-meta">${escapeHtml(repo.runtime.summary || 'No summary')}</div>
-            </div>
-          </article>
+              <span class="repo-meta">${escapeHtml(repo.runtime.summary || 'No summary')}</span>
+            </span>
+          </button>
         `;
       }).join('');
+      node.scrollTop = scrollTop;
+      if (focused) {
+        Array.from(node.children).find(row => row.dataset.selectRepo === focused)?.focus({preventScroll: true});
+      }
     }
 
     function renderTopNav() {
@@ -4240,20 +3705,34 @@ final class WebDashboardServer {
       `;
     }
 
+    function replaceModal(node, key, markup) {
+      const previous = node.querySelector('.modal-content');
+      const scrollTop = node.dataset.scrollKey === key ? previous?.scrollTop ?? 0 : 0;
+      const previousTabs = node.querySelector('.settings-tabs');
+      const tabsScroll = previousTabs?.scrollLeft ?? 0;
+      node.innerHTML = markup;
+      node.dataset.scrollKey = key;
+      const content = node.querySelector('.modal-content');
+      if (content) content.scrollTop = scrollTop;
+      const tabs = node.querySelector('.settings-tabs');
+      if (tabs) tabs.scrollLeft = tabsScroll;
+    }
+
     function renderModal() {
       const node = document.getElementById('modal-root');
       if (state.settingsModalOpen) {
-        node.innerHTML = `
+        replaceModal(node, `settings:${state.settingsPane}`, `
           <div class="modal-backdrop">
             <div class="modal-card settings-modal">
               <div class="modal-title">
                 <h2>ShipHook Settings</h2>
                 <button class="button" data-action="close-settings">${icon('close')}<span>Close</span></button>
               </div>
-              ${renderGlobalForm()}
+              ${renderSettingsTabs()}
+              <div class="modal-content">${renderGlobalForm()}</div>
             </div>
           </div>
-        `;
+        `);
         return;
       }
 
@@ -4291,19 +3770,21 @@ final class WebDashboardServer {
         `).join('');
 
         const isBuilds = state.explorerModal === 'builds';
-        node.innerHTML = `
+        replaceModal(node, `explorer:${state.explorerModal}:${repo.id}`, `
           <div class="modal-backdrop">
             <div class="modal-card">
               <div class="modal-title">
                 <h2>${isBuilds ? 'Build Explorer' : 'Release Explorer'}</h2>
                 <button class="button" data-action="close-explorer">${icon('close')}<span>Close</span></button>
               </div>
-              <div class="collection">
-                ${isBuilds ? (builds || '<div class="empty">No builds recorded yet.</div>') : (releases || '<div class="empty">No releases loaded yet.</div>')}
+              <div class="modal-content">
+                <div class="collection">
+                  ${isBuilds ? (builds || '<div class="empty">No builds recorded yet.</div>') : (releases || '<div class="empty">No releases loaded yet.</div>')}
+                </div>
               </div>
             </div>
           </div>
-        `;
+        `);
         return;
       }
 
@@ -4329,72 +3810,76 @@ final class WebDashboardServer {
         </button>
       `).join('') : '';
 
-      node.innerHTML = `
+      replaceModal(node, 'add-repository', `
         <div class="modal-backdrop">
           <div class="modal-card">
             <div class="modal-title">
               <h2>Add Repository</h2>
               <button class="button" data-action="close-add-repo">${icon('close')}<span>Close</span></button>
             </div>
-            <div class="grid two">
-              <div class="card">
-                ${sectionTitle('github', 'From GitHub')}
-                ${githubLinked ? `
-                  <div class="toolbar">
-                    <button class="button secondary" data-action="load-github-repos">${icon('refresh')}<span>${state.githubRepos.length ? 'Reload Repositories' : 'Load My Repositories'}</span></button>
-                    ${selectedGitHubRepo ? `<button class="button primary" data-action="clone-inspect-github-repo">${icon('download')}<span>Clone & Inspect</span></button>` : ''}
+            <div class="modal-content">
+              <div class="grid two">
+                <div class="card">
+                  ${sectionTitle('github', 'From GitHub')}
+                  ${githubLinked ? `
+                    <div class="toolbar">
+                      <button class="button secondary" data-action="load-github-repos">${icon('refresh')}<span>${state.githubRepos.length ? 'Reload Repositories' : 'Load My Repositories'}</span></button>
+                      ${selectedGitHubRepo ? `<button class="button primary" data-action="clone-inspect-github-repo">${icon('download')}<span>Clone & Inspect</span></button>` : ''}
+                    </div>
+                    ${state.githubReposLoading ? '<div class="empty">Loading GitHub repositories...</div>' : ''}
+                    ${state.githubReposError ? `<p class="danger-text">${escapeHtml(state.githubReposError)}</p>` : ''}
+                    ${githubRepoRows ? `<div class="github-repo-list">${githubRepoRows}</div>` : '<div class="empty">Load your GitHub repositories, then choose one to clone and inspect.</div>'}
+                  ` : `
+                    <div class="empty">Link your GitHub account in Account settings to add repositories from GitHub.</div>
+                    <div class="toolbar">
+                      <button class="button secondary" data-action="open-settings-pane" data-settings-pane="account">${icon('user')}<span>Open Account Settings</span></button>
+                    </div>
+                  `}
+                </div>
+                <div class="card">
+                  ${sectionTitle('folder', 'Local Checkout')}
+                  <div class="field-grid single">
+                    ${textInput('Local Checkout Path', 'addRepo.localCheckoutPath', addRepoDraft.localCheckoutPath)}
+                    ${textInput('Fallback Owner', 'addRepo.fallbackOwner', addRepoDraft.fallbackOwner)}
+                    ${textInput('Fallback Repo', 'addRepo.fallbackRepo', addRepoDraft.fallbackRepo)}
+                    ${textInput('Fallback Branch', 'addRepo.fallbackBranch', addRepoDraft.fallbackBranch)}
                   </div>
-                  ${state.githubReposLoading ? '<div class="empty">Loading GitHub repositories...</div>' : ''}
-                  ${state.githubReposError ? `<p class="danger-text">${escapeHtml(state.githubReposError)}</p>` : ''}
-                  ${githubRepoRows ? `<div class="github-repo-list">${githubRepoRows}</div>` : '<div class="empty">Load your GitHub repositories, then choose one to clone and inspect.</div>'}
+                  <div class="toolbar">
+                    <button class="button secondary" data-action="inspect-repo">${icon('search')}<span>Inspect Checkout</span></button>
+                  </div>
+                </div>
+              </div>
+              <div class="card" style="margin-top: 14px;">
+                ${sectionTitle('sparkles', 'Inspection Result')}
+                ${preview ? `
+                  <div class="tiny">Generated repository configuration</div>
+                  <strong>${escapeHtml(preview.suggestedRepository.name || preview.suggestedRepository.id)}</strong>
+                  <p>${escapeHtml((preview.inspection.owner || addRepoDraft.fallbackOwner || '') + '/' + (preview.inspection.repo || addRepoDraft.fallbackRepo || ''))}</p>
+                  <div class="field-grid single" style="margin-top: 12px;">
+                    ${schemes.length ? selectInput('Build Scheme', 'addRepo.selectedScheme', addRepoDraft.selectedScheme, schemes.map(scheme => [scheme, scheme])) : readOnlyInput('Build Scheme', addRepoDraft.selectedScheme || preview.inspection.suggestedScheme || 'None found')}
+                    ${textInput('Bundle ID Override (optional)', 'addRepo.bundleIdentifierOverride', addRepoDraft.bundleIdentifierOverride)}
+                  </div>
+                  <div class="link-row tiny">
+                    <span>Workspace: ${escapeHtml(preview.inspection.workspacePath || 'None')}</span>
+                    <span>Project: ${escapeHtml(preview.inspection.projectPath || 'None')}</span>
+                  </div>
+                  <div class="toolbar">
+                    <button class="button primary" data-action="confirm-add-repo">${icon('plus')}<span>Add Repository</span></button>
+                  </div>
                 ` : `
-                  <div class="empty">Link your GitHub account in Account settings to add repositories from GitHub.</div>
-                  <div class="toolbar">
-                    <button class="button secondary" data-action="open-settings-pane" data-settings-pane="account">${icon('user')}<span>Open Account Settings</span></button>
-                  </div>
+                  <div class="empty">Inspect a local checkout or clone from GitHub to generate the repository configuration.</div>
                 `}
               </div>
-              <div class="card">
-                ${sectionTitle('folder', 'Local Checkout')}
-                <div class="field-grid single">
-                  ${textInput('Local Checkout Path', 'addRepo.localCheckoutPath', addRepoDraft.localCheckoutPath)}
-                  ${textInput('Fallback Owner', 'addRepo.fallbackOwner', addRepoDraft.fallbackOwner)}
-                  ${textInput('Fallback Repo', 'addRepo.fallbackRepo', addRepoDraft.fallbackRepo)}
-                  ${textInput('Fallback Branch', 'addRepo.fallbackBranch', addRepoDraft.fallbackBranch)}
-                </div>
-                <div class="toolbar">
-                  <button class="button secondary" data-action="inspect-repo">${icon('search')}<span>Inspect Checkout</span></button>
-                </div>
-              </div>
-            </div>
-            <div class="card" style="margin-top: 14px;">
-              ${sectionTitle('sparkles', 'Inspection Result')}
-              ${preview ? `
-                <div class="tiny">Generated repository configuration</div>
-                <strong>${escapeHtml(preview.suggestedRepository.name || preview.suggestedRepository.id)}</strong>
-                <p>${escapeHtml((preview.inspection.owner || addRepoDraft.fallbackOwner || '') + '/' + (preview.inspection.repo || addRepoDraft.fallbackRepo || ''))}</p>
-                <div class="field-grid single" style="margin-top: 12px;">
-                  ${schemes.length ? selectInput('Build Scheme', 'addRepo.selectedScheme', addRepoDraft.selectedScheme, schemes.map(scheme => [scheme, scheme])) : readOnlyInput('Build Scheme', addRepoDraft.selectedScheme || preview.inspection.suggestedScheme || 'None found')}
-                </div>
-                <div class="link-row tiny">
-                  <span>Workspace: ${escapeHtml(preview.inspection.workspacePath || 'None')}</span>
-                  <span>Project: ${escapeHtml(preview.inspection.projectPath || 'None')}</span>
-                </div>
-                <div class="toolbar">
-                  <button class="button primary" data-action="confirm-add-repo">${icon('plus')}<span>Add Repository</span></button>
-                </div>
-              ` : `
-                <div class="empty">Inspect a local checkout or clone from GitHub to generate the repository configuration.</div>
-              `}
             </div>
           </div>
         </div>
-      `;
+      `);
     }
 
     function paneTab(id, label) {
       const iconName = id === 'status' ? 'activity' : (id === 'builds' ? 'history' : 'gear');
-      return `<button class="tab ${state.activePane === id ? 'active' : ''}" data-action="set-pane" data-pane="${id}">${icon(iconName)}<span>${escapeHtml(label)}</span></button>`;
+      const active = state.activePane === id;
+      return `<button class="tab ${active ? 'active' : ''}" data-action="set-pane" data-pane="${id}" aria-controls="pane-${id}" ${active ? 'aria-current="page"' : ''}>${icon(iconName)}<span>${escapeHtml(label)}</span></button>`;
     }
 
     function sectionTitle(iconName, label, level = 'h3') {
@@ -4416,6 +3901,17 @@ final class WebDashboardServer {
       `;
     }
 
+    function renderSettingsTabs() {
+      const tabs = [
+        settingsTabButton('general', 'sliders', 'General'),
+        settingsTabButton('automation', 'activity', 'Automation'),
+        settingsTabButton('account', 'user', 'Account'),
+        settingsTabButton('signing', 'shield', 'Signing'),
+        settingsTabButton('files', 'folder', 'Files')
+      ].join('');
+      return `<nav class="settings-tabs" aria-label="Settings views">${tabs}</nav>`;
+    }
+
     function renderGlobalForm() {
       const snapshot = state.snapshot;
       const config = state.draftConfig;
@@ -4430,14 +3926,6 @@ final class WebDashboardServer {
       const profileOptions = snapshot.global.availableNotarizationProfiles.length
         ? snapshot.global.availableNotarizationProfiles.map(profile => `<span class="badge">${escapeHtml(profile)}</span>`).join('')
         : '<span class="tiny">No notarization profiles stored yet.</span>';
-
-      const tabs = [
-        settingsTabButton('general', 'sliders', 'General'),
-        settingsTabButton('automation', 'activity', 'Automation'),
-        settingsTabButton('account', 'user', 'Account'),
-        settingsTabButton('signing', 'shield', 'Signing'),
-        settingsTabButton('files', 'folder', 'Files')
-      ].join('');
 
       const panes = {
         general: `
@@ -4581,12 +4069,7 @@ final class WebDashboardServer {
         `
       };
 
-      return `
-        <div class="settings-shell">
-          <div class="settings-tabs">${tabs}</div>
-          ${panes[state.settingsPane] || panes.general}
-        </div>
-      `;
+      return panes[state.settingsPane] || panes.general;
     }
 
     function renderAccountSecurityPane() {
@@ -4634,7 +4117,7 @@ final class WebDashboardServer {
         ? security.apiTokens.map(token => `
           <div class="security-row compact">
             <div class="security-row-main">
-              <strong>${escapeHtml(token.name)}</strong>
+              <strong>${escapeHtml(token.name)}${token.repositoryID ? ' · ' + escapeHtml((state.snapshot?.repositories || []).find(repo => repo.id === token.repositoryID)?.name || token.repositoryID) : ''}</strong>
               <span class="tiny">${escapeHtml(token.prefix)}... · ${escapeHtml((token.scopes || []).length ? token.scopes.join(', ') : 'legacy full access')} · created ${escapeHtml(formatDate(token.createdAt))}${token.expiresAt ? ' · expires ' + escapeHtml(formatDate(token.expiresAt)) : ''}${token.lastUsedAt ? ' · last used ' + escapeHtml(formatDate(token.lastUsedAt)) : ''}</span>
             </div>
             <div class="security-row-actions">
@@ -4730,6 +4213,23 @@ final class WebDashboardServer {
               <div class="security-list">${passkeyRows}</div>
             </div>
             <div class="settings-card">
+              <h3 class="section-title">\(WebDashboardBrand.glyph(cssClass: "developer-glyph", developer: true))<span>ShipHook Developer</span></h3>
+              <div class="field-grid single">
+                ${textInput('Developer Token Name', 'security.developerTokenName', securityDraft.developerTokenName)}
+                <label>Project
+                  <select data-field="security.developerRepositoryID">
+                    <option value="">Select project</option>
+                    ${(state.snapshot?.repositories || []).filter(repo => repo.configuration.buildMode === 'xcodeArchive').map(repo => `<option value="${escapeHtmlAttr(repo.id)}" ${repo.id === securityDraft.developerRepositoryID ? 'selected' : ''}>${escapeHtml(repo.name)}</option>`).join('')}
+                  </select>
+                </label>
+                <label class="badge"><input type="checkbox" data-field="security.developerCanPublish" ${securityDraft.developerCanPublish ? 'checked' : ''}> Allow publishing beta and stable releases</label>
+                <label class="badge"><input type="checkbox" data-field="security.developerCanImportArchive" ${securityDraft.developerCanImportArchive ? 'checked' : ''}> Allow uploading Xcode archives</label>
+              </div>
+              <div class="toolbar">
+                <button class="button secondary" data-action="security-create-developer-token">Create Developer Token</button>
+              </div>
+            </div>
+            <div class="settings-card">
               ${sectionTitle('terminal', 'API Access')}
               <p class="settings-note">Create bearer tokens for scripts and external systems. Tokens are only shown once and can be used with <code>Authorization: Bearer ...</code>.</p>
               <div class="security-list">${apiTokenRows}</div>
@@ -4761,7 +4261,8 @@ final class WebDashboardServer {
     }
 
     function settingsTabButton(id, iconName, label) {
-      return `<button class="settings-tab ${state.settingsPane === id ? 'active' : ''}" data-action="set-settings-pane" data-settings-pane="${id}">${icon(iconName)}<span>${escapeHtml(label)}</span></button>`;
+      const active = state.settingsPane === id;
+      return `<button class="settings-tab ${active ? 'active' : ''}" data-action="set-settings-pane" data-settings-pane="${id}" ${active ? 'aria-current="page"' : ''}>${icon(iconName)}<span>${escapeHtml(label)}</span></button>`;
     }
 
     function apiScopeToggle(scope, label) {
@@ -4790,7 +4291,7 @@ final class WebDashboardServer {
         statusLabel,
         isManual ? 'neutral' : activityTone(statusLabel)
       );
-      const channelText = repo.runtime.releaseChannel === 'beta' ? 'Channel: Beta' : 'Channel: Stable';
+      const channelLabel = repo.runtime.releaseChannel === 'beta' ? 'Beta' : 'Stable';
       const stageMessages = repo.runtime.stageMessages || [];
       const stageList = stageMessages.length ? `
         <div class="stage-list">
@@ -4827,15 +4328,16 @@ final class WebDashboardServer {
       node.innerHTML = `
         <section class="panel">
           <div class="status-card-head">
-            <div></div>
+            <strong class="status-title">${icon(isManual ? 'check' : (repo.configuration.isEnabled ? 'activity' : 'pause'))}<span>${escapeHtml(statusTitleLabel.charAt(0).toUpperCase() + statusTitleLabel.slice(1))}</span></strong>
             ${statusBadge}
           </div>
-          <strong class="status-title">${icon(isManual ? 'check' : (repo.configuration.isEnabled ? 'activity' : 'pause'))}<span>${escapeHtml(statusTitleLabel.charAt(0).toUpperCase() + statusTitleLabel.slice(1))}</span></strong>
           <p>${escapeHtml(repo.runtime.summary)}</p>
           ${authorLine(repo.runtime.lastCommitAuthorLogin, repo.runtime.lastCommitAuthorAvatarURL, repo.runtime.lastCommitAuthorProfileURL, 'published this commit')}
-          <p>Current version: ${escapeHtml(repo.version || 'Unknown')}</p>
-          <p>${escapeHtml(channelText)}</p>
-          <p>Published version: ${escapeHtml(repo.publishedVersion || 'None')}</p>
+          <dl class="status-metadata">
+            <div><dt>Current version</dt><dd>${escapeHtml(repo.version || 'Unknown')}</dd></div>
+            <div><dt>Channel</dt><dd>${escapeHtml(channelLabel)}</dd></div>
+            <div><dt>Published version</dt><dd>${escapeHtml(repo.publishedVersion || 'None')}</dd></div>
+          </dl>
           ${progress}
           ${repo.runtime.lastError ? `<p class="danger-text">${escapeHtml(repo.runtime.lastError)}</p>${suggestionCards}` : ''}
           <div class="row tiny" style="margin-top: 10px;">
@@ -4978,7 +4480,11 @@ final class WebDashboardServer {
                   ${readOnlyInput('Repository ID', draft.id)}
                   ${textInput('GitHub Owner', 'repo.owner', draft.owner)}
                   ${textInput('Repository', 'repo.repo', draft.repo)}
-                  ${textInput('Branch', 'repo.branch', draft.branch)}
+                  ${textInput('Source Branch', 'repo.branch', draft.branch)}
+                  ${textInput('Appcast Publishing Branch', 'repo.feedBranch', draft.feedBranch)}
+                  ${textInput('Release Namespace', 'repo.releaseNamespace', draft.releaseNamespace)}
+                  ${textInput('Additional Trusted Test Branches', 'repo.developerTestBranches', (draft.developerTestBranches || []).join(', '))}
+                  ${textInput('Bundle Identifier for Archive Imports', 'repo.developerArchiveBundleID', draft.developerArchiveBundleID)}
                   ${textInput('Working Directory', 'repo.workingDirectory', draft.workingDirectory)}
                   ${textInput('Local Checkout Path', 'repo.localCheckoutPath', draft.localCheckoutPath)}
                   ${selectInput('Build Mode', 'repo.buildMode', draft.buildMode, [
@@ -5014,6 +4520,7 @@ final class WebDashboardServer {
                   ${textInput('Project Path', 'repo.xcode.projectPath', draft.xcode.projectPath)}
                   ${textInput('Scheme', 'repo.xcode.scheme', draft.xcode.scheme)}
                   ${textInput('App Name', 'repo.xcode.appName', draft.xcode.appName)}
+                  ${textInput('Bundle ID Override (optional)', 'repo.xcode.bundleIdentifierOverride', draft.xcode.bundleIdentifierOverride)}
                   ${textInput('Configuration', 'repo.xcode.configuration', draft.xcode.configuration)}
                   ${textInput('Archive Path', 'repo.xcode.archivePath', draft.xcode.archivePath)}
                   ${textInput('Artifact Path', 'repo.xcode.artifactPath', draft.xcode.artifactPath)}
@@ -5027,6 +4534,7 @@ final class WebDashboardServer {
             <section class="editor-section">
               <div class="section-header">
                 ${sectionTitle('sparkles', 'Sparkle')}
+                ${toggleInput('GitHub Releases only', 'repo.githubOnlyReleases', draft.githubOnlyReleases)}
                 ${sectionToggle('sparkle', state.configSections.sparkle)}
               </div>
               ${state.configSections.sparkle ? `
@@ -5404,6 +4912,21 @@ final class WebDashboardServer {
       renderModal();
     }
 
+    async function createDeveloperTokenFromSettings() {
+      const name = securityDraft.developerTokenName.trim();
+      const repositoryID = securityDraft.developerRepositoryID;
+      if (!name || !repositoryID) throw new Error('Enter a token name and select a project.');
+      const scopes = ['developer-test'];
+      if (securityDraft.developerCanPublish) scopes.push('developer-publish');
+      if (securityDraft.developerCanImportArchive) scopes.push('developer-archive');
+      const result = await securityRequest('/api/auth/tokens', { name, repositoryID, scopes }, 'Developer token created.');
+      state.securityCreatedToken = result?.token || '';
+      securityDraft.developerTokenName = '';
+      securityDraft.developerCanPublish = false;
+      securityDraft.developerCanImportArchive = false;
+      renderModal();
+    }
+
     async function revokeAPITokenFromSettings(id) {
       await securityRequest('/api/auth/tokens/revoke', { id }, 'API token revoked.');
       if (state.securityCreatedToken) {
@@ -5617,13 +5140,11 @@ final class WebDashboardServer {
 
       const selectedRepo = target.getAttribute('data-select-repo');
       if (selectedRepo) {
-        const didChangeProject = state.selectedRepoId !== selectedRepo;
+        const drawerWasOpen = state.mobileSidebarOpen;
         state.selectedRepoId = selectedRepo;
         state.mobileSidebarOpen = false;
-        if (didChangeProject) {
-          animateNavigation('project');
-        }
         render();
+        if (drawerWasOpen) document.querySelector('.mobile-sidebar-toggle').focus();
         resetWorkspaceScroll();
         return;
       }
@@ -5633,7 +5154,6 @@ final class WebDashboardServer {
         switch (action) {
           case 'set-pane':
             state.activePane = target.dataset.pane;
-            animateNavigation('main');
             render();
             resetWorkspaceScroll();
             break;
@@ -5644,10 +5164,12 @@ final class WebDashboardServer {
           case 'open-sidebar':
             state.mobileSidebarOpen = true;
             render();
+            (document.querySelector('.repo-card.active') ?? document.querySelector('.repo-card'))?.focus();
             break;
           case 'close-sidebar':
             state.mobileSidebarOpen = false;
             render();
+            document.querySelector('.mobile-sidebar-toggle').focus();
             break;
           case 'open-settings':
             openSettingsModal();
@@ -5657,7 +5179,6 @@ final class WebDashboardServer {
             break;
           case 'set-settings-pane':
             state.settingsPane = target.dataset.settingsPane || 'general';
-            animateNavigation('settings');
             renderModal();
             if (state.settingsPane === 'account' && !state.securityState && !state.securityLoading) {
               await fetchSecurityState();
@@ -5680,7 +5201,6 @@ final class WebDashboardServer {
             state.addRepoInspectionPreview = null;
             state.explorerModal = null;
             state.settingsModalOpen = false;
-            animateNavigation('modal');
             if (!state.securityState && !state.securityLoading) {
               await fetchSecurityState().catch(() => {});
             }
@@ -5731,7 +5251,8 @@ final class WebDashboardServer {
                 fallbackOwner: addRepoDraft.fallbackOwner,
                 fallbackRepo: addRepoDraft.fallbackRepo,
                 fallbackBranch: addRepoDraft.fallbackBranch,
-                selectedScheme: addRepoDraft.selectedScheme || null
+                selectedScheme: addRepoDraft.selectedScheme || null,
+                bundleIdentifierOverride: addRepoDraft.bundleIdentifierOverride || null
               }
             }, 'Repository added.');
             state.addRepoWizardOpen = false;
@@ -5838,6 +5359,9 @@ final class WebDashboardServer {
           case 'security-create-api-token':
             await createAPITokenFromSettings();
             break;
+          case 'security-create-developer-token':
+            await createDeveloperTokenFromSettings();
+            break;
           case 'security-revoke-api-token':
             if (window.confirm('Revoke this API token? Any scripts using it will stop working immediately.')) {
               await revokeAPITokenFromSettings(target.dataset.tokenId);
@@ -5911,6 +5435,15 @@ final class WebDashboardServer {
           } catch {
             target.style.borderColor = 'rgba(255,109,122,0.8)';
             return;
+          }
+        } else if (field === 'repo.developerTestBranches') {
+          repo.developerTestBranches = value.split(',').map(branch => branch.trim()).filter(Boolean);
+        } else if (field === 'repo.releaseNamespace') {
+          const defaultFeed = namespace => `https://${repo.owner}.github.io/${repo.repo}${namespace ? '/apps/' + namespace : ''}/appcast.xml`;
+          const previous = repo.releaseNamespace || '';
+          repo.releaseNamespace = value.trim();
+          if (repo.sparkle && (!repo.sparkle.appcastURL || repo.sparkle.appcastURL === defaultFeed(previous))) {
+            repo.sparkle.appcastURL = defaultFeed(repo.releaseNamespace);
           }
         } else {
           updateByPath(repo, field.replace('repo.', ''), value);
@@ -6247,6 +5780,7 @@ private final class WebDashboardSecurityController {
             var prefix: String
             var tokenHash: String
             var scopes: [String]?
+            var repositoryID: String?
             var createdAt: Date
             var expiresAt: Date?
             var lastUsedAt: Date?
@@ -6355,6 +5889,22 @@ private final class WebDashboardSecurityController {
         var expiresAt: Date
     }
 
+    private struct PendingDeveloperSignIn {
+        struct Approval {
+            let username: String
+            let repositoryID: String
+            let name: String
+            let scopes: [String]
+        }
+
+        let secretHash: String
+        let expiresAt: Date
+        let setup: DeveloperProjectSetup?
+        var approval: Approval?
+        var preparingProject = false
+        var setupError: String?
+    }
+
     struct AuditEntry: Codable {
         var id: String
         var occurredAt: Date
@@ -6387,9 +5937,10 @@ private final class WebDashboardSecurityController {
     private var settings: StoredSettings
     private var didBootstrapThisLaunch = false
     private var sessions: [String: Session] = [:]
+    private var developerSignIns: [UUID: PendingDeveloperSignIn] = [:]
     private var challenges: [String: PendingChallenge] = [:]
     private var failuresByKey: [String: [Date]] = [:]
-    private var pendingCookieHeader: String?
+    private var pendingCookieHeaders: [ObjectIdentifier: String] = [:]
     private var auditEntries: [AuditEntry] = []
 
     init() {
@@ -6482,6 +6033,7 @@ private final class WebDashboardSecurityController {
                         name: token.name,
                         prefix: token.prefix,
                         scopes: token.scopes,
+                        repositoryID: token.repositoryID,
                         createdAt: token.createdAt,
                         expiresAt: token.expiresAt,
                         lastUsedAt: token.lastUsedAt
@@ -6542,32 +6094,187 @@ private final class WebDashboardSecurityController {
             guard let username = currentUsernameUnlocked(request: request) else {
                 throw SecurityError.unauthorized
             }
-            let token = "shiphook_\(randomData(length: 32).base64URLEncodedString())"
             let scopes = Self.normalizedTokenScopes(payload.scopes)
+            if payload.scopes != nil, scopes?.isEmpty != false {
+                throw SecurityError.invalidInput("Select at least one valid token permission.")
+            }
+            let developerScopes = Set(["developer-test", "developer-publish", "developer-archive", "developer-worktree"])
+            let selected = Set(scopes ?? [])
+            if payload.repositoryID != nil {
+                guard selected.contains("developer-test"), selected.isSubset(of: developerScopes) else {
+                    throw SecurityError.invalidInput("Project tokens can only be used for developer builds and releases.")
+                }
+            } else if !selected.isDisjoint(with: developerScopes) {
+                throw SecurityError.invalidInput("Select a project for this developer token.")
+            }
             let expiresAt = Self.expiryDate(explicit: payload.expiresAt, days: payload.expiresInDays)
-            let record = StoredSettings.APIToken(
-                id: UUID().uuidString,
-                username: username,
-                name: name,
-                prefix: String(token.prefix(18)),
-                tokenHash: Self.apiTokenHash(token),
-                scopes: scopes,
-                createdAt: Date(),
-                expiresAt: expiresAt,
-                lastUsedAt: nil
-            )
-            settings.apiTokens.append(record)
-            try persistSettingsLocked()
-            appendAuditEntryLocked(username: username, action: "api_token.created", detail: name, request: request)
-            return WebDashboardAPITokenCreateResponse(
-                ok: true,
-                id: record.id,
-                name: record.name,
-                prefix: record.prefix,
-                token: token,
-                message: "API token created. Copy it now; ShipHook will not show it again."
+            return try issueAPITokenLocked(
+                name: name, username: username, scopes: scopes, repositoryID: payload.repositoryID,
+                expiresAt: expiresAt, request: request
             )
         }
+    }
+
+    private func issueAPITokenLocked(name: String, username: String, scopes: [String]?, repositoryID: String?, expiresAt: Date?, request: HttpRequest) throws -> WebDashboardAPITokenCreateResponse {
+        let token = "shiphook_\(randomData(length: 32).base64URLEncodedString())"
+        let record = StoredSettings.APIToken(
+            id: UUID().uuidString,
+            username: username,
+            name: name,
+            prefix: String(token.prefix(18)),
+            tokenHash: Self.apiTokenHash(token),
+            scopes: scopes,
+            repositoryID: repositoryID,
+            createdAt: Date(),
+            expiresAt: expiresAt,
+            lastUsedAt: nil
+        )
+        settings.apiTokens.append(record)
+        do {
+            try persistSettingsLocked()
+        } catch {
+            settings.apiTokens.removeLast()
+            throw error
+        }
+        appendAuditEntryLocked(username: username, action: "api_token.created", detail: name, request: request)
+        return WebDashboardAPITokenCreateResponse(
+            ok: true,
+            id: record.id,
+            name: record.name,
+            prefix: record.prefix,
+            token: token,
+            message: "API token created. Copy it now; ShipHook will not show it again."
+        )
+    }
+
+    func beginDeveloperSignIn(setup: DeveloperProjectSetup? = nil) throws -> DeveloperSignInChallenge {
+        try queue.sync {
+            guard !settings.admins.isEmpty else {
+                throw SecurityError.invalidInput("Create a web account in ShipHook → Settings → Automation → Web Accounts on the build Mac, then try again.")
+            }
+            let now = Date()
+            developerSignIns = developerSignIns.filter { $0.value.expiresAt > now }
+            guard developerSignIns.count < 64 else { throw SecurityError.rateLimited }
+            let id = UUID()
+            let secret = UUID().uuidString + UUID().uuidString
+            developerSignIns[id] = PendingDeveloperSignIn(
+                secretHash: Self.apiTokenHash(secret), expiresAt: now.addingTimeInterval(600), setup: setup
+            )
+            return DeveloperSignInChallenge(id: id, secret: secret, verificationCode: String(id.uuidString.prefix(6)))
+        }
+    }
+
+    func isPendingDeveloperSignIn(_ id: UUID) -> Bool {
+        queue.sync {
+            guard let signIn = developerSignIns[id] else { return false }
+            return signIn.expiresAt > Date() && signIn.approval == nil && !signIn.preparingProject && signIn.setupError == nil
+        }
+    }
+
+    func developerProjectSetup(_ id: UUID) -> DeveloperProjectSetup? {
+        queue.sync { developerSignIns[id]?.setup }
+    }
+
+    func reserveDeveloperSetup(_ id: UUID, request: HttpRequest) throws -> String {
+        try queue.sync {
+            guard let username = developerBrowserUsernameLocked(request: request),
+                  adminLocked(username: username)?.mustChangePassword == false else { throw SecurityError.unauthorized }
+            guard var signIn = developerSignIns[id], signIn.setup != nil, signIn.expiresAt > Date(),
+                  signIn.approval == nil, !signIn.preparingProject, signIn.setupError == nil else {
+                throw SecurityError.invalidInput("Project setup was already started or expired. Return to ShipHook Developer.")
+            }
+            signIn.preparingProject = true
+            developerSignIns[id] = signIn
+            appendAuditEntryLocked(username: username, action: "developer.setup.approved", detail: signIn.setup?.slug, request: request)
+            return username
+        }
+    }
+
+    func finishDeveloperSetup(_ id: UUID, username: String, result: Result<DeveloperProject, Error>) {
+        queue.sync {
+            guard var signIn = developerSignIns[id], signIn.preparingProject else { return }
+            signIn.preparingProject = false
+            switch result {
+            case let .success(project):
+                signIn.approval = projectApproval(project, username: username)
+            case let .failure(error):
+                signIn.setupError = error.localizedDescription
+            }
+            developerSignIns[id] = signIn
+        }
+    }
+
+    private func projectApproval(_ project: DeveloperProject, username: String) -> PendingDeveloperSignIn.Approval {
+        var scopes = ["developer-test"]
+        if project.canPublish { scopes.append("developer-publish") }
+        if project.canImportArchive { scopes.append("developer-archive") }
+        if project.canRunWorkingCopy == true { scopes.append("developer-worktree") }
+        return .init(username: username, repositoryID: project.id, name: "ShipHook Developer · \(project.name)", scopes: scopes)
+    }
+
+    func developerBrowserUsername(request: HttpRequest) -> String? {
+        queue.sync { developerBrowserUsernameLocked(request: request) }
+    }
+
+    private func developerBrowserUsernameLocked(request: HttpRequest) -> String? {
+        guard let id = sessionID(from: request), let session = sessions[id], session.expiresAt > Date(),
+              adminLocked(username: session.username) != nil,
+              isSafeMethod(request) || hasSameOriginMutationHeader(request) else { return nil }
+        return session.username
+    }
+
+    func approveDeveloperSignIn(_ id: UUID, project: DeveloperProject, request: HttpRequest) throws {
+        try queue.sync {
+            guard let username = developerBrowserUsernameLocked(request: request),
+                  adminLocked(username: username)?.mustChangePassword == false else {
+                throw SecurityError.unauthorized
+            }
+            guard var signIn = developerSignIns[id], signIn.expiresAt > Date(), signIn.approval == nil else {
+                throw SecurityError.invalidInput("This sign-in request has expired. Start again in ShipHook Developer.")
+            }
+            guard signIn.setup == nil else { throw SecurityError.unauthorized }
+            signIn.approval = projectApproval(project, username: username)
+            developerSignIns[id] = signIn
+            appendAuditEntryLocked(username: username, action: "developer.sign_in.approved", detail: project.id, request: request)
+        }
+    }
+
+    func completeDeveloperSignIn(_ exchange: DeveloperSignInExchange, request: HttpRequest) throws -> DeveloperSignInResult {
+        try queue.sync {
+            guard let signIn = matchingDeveloperSignInLocked(exchange) else {
+                throw SecurityError.invalidInput("This sign-in request has expired. Start again in ShipHook Developer.")
+            }
+            if let message = signIn.setupError {
+                developerSignIns.removeValue(forKey: exchange.id)
+                throw SecurityError.invalidInput(message)
+            }
+            guard let approval = signIn.approval else {
+                return DeveloperSignInResult(token: nil, message: signIn.preparingProject ? "Preparing the build Mac checkout…" : nil)
+            }
+            guard adminLocked(username: approval.username)?.mustChangePassword == false else {
+                developerSignIns.removeValue(forKey: exchange.id)
+                throw SecurityError.unauthorized
+            }
+            let token = try issueAPITokenLocked(
+                name: approval.name, username: approval.username, scopes: approval.scopes,
+                repositoryID: approval.repositoryID, expiresAt: Self.expiryDate(explicit: nil, days: 90), request: request
+            ).token
+            developerSignIns.removeValue(forKey: exchange.id)
+            return DeveloperSignInResult(token: token)
+        }
+    }
+
+    func cancelDeveloperSignIn(_ exchange: DeveloperSignInExchange) {
+        queue.sync {
+            guard matchingDeveloperSignInLocked(exchange) != nil else { return }
+            developerSignIns.removeValue(forKey: exchange.id)
+        }
+    }
+
+    private func matchingDeveloperSignInLocked(_ exchange: DeveloperSignInExchange) -> PendingDeveloperSignIn? {
+        guard let signIn = developerSignIns[exchange.id], signIn.expiresAt > Date(),
+              constantTimeEquals(Data(signIn.secretHash.utf8), Data(Self.apiTokenHash(exchange.secret).utf8)) else { return nil }
+        return signIn
     }
 
     func revokeAPIToken(using payload: WebDashboardAPITokenDeleteRequest, request: HttpRequest) throws -> WebDashboardAuthMessageResponse {
@@ -6591,8 +6298,7 @@ private final class WebDashboardSecurityController {
 
     func pendingCookieHeader(for request: HttpRequest) -> String? {
         queue.sync {
-            defer { pendingCookieHeader = nil }
-            return pendingCookieHeader
+            pendingCookieHeaders.removeValue(forKey: ObjectIdentifier(request))
         }
     }
 
@@ -6602,7 +6308,7 @@ private final class WebDashboardSecurityController {
             if let sessionID = sessionID(from: request) {
                 sessions.removeValue(forKey: sessionID)
             }
-            pendingCookieHeader = cookieHeader(value: "", expiresAt: Date(timeIntervalSince1970: 0), secure: isSecureRequest(request))
+            pendingCookieHeaders[ObjectIdentifier(request)] = cookieHeader(value: "", expiresAt: Date(timeIntervalSince1970: 0), secure: isSecureRequest(request))
             appendAuditEntryLocked(username: username, action: "auth.logout", detail: nil, request: request)
         }
     }
@@ -6622,6 +6328,9 @@ private final class WebDashboardSecurityController {
         }
 
         return try queue.sync {
+            guard !didBootstrapThisLaunch, settings.admins.isEmpty, !settings.passwordConfigured else {
+                throw SecurityError.bootstrapUnavailable
+            }
             settings.username = username
             settings.publicBaseURL = normalizedBaseURL(payload.publicBaseURL)
             settings.sessionDurationHours = max(1, payload.sessionDurationHours ?? 12)
@@ -6629,7 +6338,7 @@ private final class WebDashboardSecurityController {
             settings.passwordConfigured = true
             try persistSettingsLocked()
             didBootstrapThisLaunch = true
-            let sessionID = createSessionLocked(username: username, secure: isSecureRequest(request))
+            let sessionID = createSessionLocked(username: username, request: request)
             _ = sessionID
             appendAuditEntryLocked(username: username, action: "bootstrap.completed", detail: "Initial administrator created.", request: request)
             return WebDashboardAuthMessageResponse(
@@ -6656,7 +6365,7 @@ private final class WebDashboardSecurityController {
                 throw SecurityError.invalidCredential
             }
             failuresByKey.removeValue(forKey: key)
-            _ = createSessionLocked(username: username, secure: isSecureRequest(request))
+            _ = createSessionLocked(username: username, request: request)
             appendAuditEntryLocked(username: username, action: "auth.login.password", detail: nil, request: request)
             return WebDashboardAuthMessageResponse(
                 ok: true,
@@ -6702,7 +6411,7 @@ private final class WebDashboardSecurityController {
             try storePasswordLocked(payload.newPassword, for: admin.username, mustChangePassword: false, passwordSetupToken: nil)
             settings.passwordConfigured = true
             try persistSettingsLocked()
-            _ = createSessionLocked(username: admin.username, secure: isSecureRequest(request))
+            _ = createSessionLocked(username: admin.username, request: request)
             appendAuditEntryLocked(username: admin.username, action: "auth.invite.accepted", detail: "Password set from invite/reset link.", request: request)
             return WebDashboardAuthMessageResponse(ok: true, message: "Password set. Signed in.", passkeysAvailable: !settings.passkeys.isEmpty)
         }
@@ -6712,17 +6421,8 @@ private final class WebDashboardSecurityController {
         guard isAuthorized(request: request, requiringScope: "admin") else {
             throw SecurityError.unauthorized
         }
-        let username = rawUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !username.isEmpty else {
-            throw SecurityError.invalidInput("Username is required.")
-        }
         return try queue.sync {
-            guard adminLocked(username: username) == nil else {
-                throw SecurityError.invalidInput("That username already exists.")
-            }
-            let setupToken = randomData(length: 24).base64URLEncodedString()
-            try storePasswordLocked("", for: username, mustChangePassword: true, passwordSetupToken: setupToken, generatePasswordHash: false)
-            try persistSettingsLocked()
+            let (username, setupToken) = try createAdminInviteLocked(rawUsername)
             appendAuditEntryLocked(username: currentUsernameUnlocked(request: request), action: "admin.invited", detail: "@\(username)", request: request)
             return WebDashboardAdminLinkResponse(
                 ok: true,
@@ -6731,6 +6431,52 @@ private final class WebDashboardSecurityController {
                 message: "Administrator invite created."
             )
         }
+    }
+
+    func desktopWebAccounts() -> [DesktopWebAccount] {
+        queue.sync {
+            settings.admins.map {
+                DesktopWebAccount(username: $0.username, needsSetup: $0.mustChangePassword || $0.passwordHash == nil)
+            }.sorted { $0.username.localizedCaseInsensitiveCompare($1.username) == .orderedAscending }
+        }
+    }
+
+    func inviteDesktopWebAccount(username: String, baseURL: String?, localURL: String) throws -> URL {
+        try queue.sync {
+            let supplied = baseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let address = supplied.flatMap { $0.isEmpty ? nil : $0 } ?? settings.publicBaseURL ?? localURL
+            guard let url = ShipHookServerAddress.url(address),
+                  var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+                throw SecurityError.invalidInput("Enter the dashboard’s HTTPS URL or its local HTTP address.")
+            }
+            let (name, setupToken) = try createAdminInviteLocked(username)
+            components.queryItems = [URLQueryItem(name: "invite", value: setupToken)]
+            appendAuditEntryLocked(username: nil, action: "admin.invited", detail: "@\(name) from the Mac app", request: nil)
+            guard let url = components.url else {
+                throw SecurityError.invalidInput("The dashboard URL is invalid.")
+            }
+            return url
+        }
+    }
+
+    private func createAdminInviteLocked(_ rawUsername: String) throws -> (String, String) {
+        let username = rawUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !username.isEmpty else {
+            throw SecurityError.invalidInput("Username is required.")
+        }
+        guard adminLocked(username: username) == nil else {
+            throw SecurityError.invalidInput("That username already exists.")
+        }
+        let setupToken = randomData(length: 24).base64URLEncodedString()
+        let previous = settings
+        try storePasswordLocked("", for: username, mustChangePassword: true, passwordSetupToken: setupToken, generatePasswordHash: false)
+        do {
+            try persistSettingsLocked()
+        } catch {
+            settings = previous
+            throw error
+        }
+        return (username, setupToken)
     }
 
     func createPasswordResetLink(for rawUsername: String, request: HttpRequest) throws -> WebDashboardAdminLinkResponse {
@@ -6960,7 +6706,7 @@ private final class WebDashboardSecurityController {
                 settings.passkeys[index].signCount = signCount
                 try persistSettingsLocked()
             }
-            _ = createSessionLocked(username: settings.passkeys[index].username, secure: isSecureRequest(request))
+            _ = createSessionLocked(username: settings.passkeys[index].username, request: request)
             appendAuditEntryLocked(username: settings.passkeys[index].username, action: "auth.login.passkey", detail: settings.passkeys[index].name, request: request)
             return WebDashboardAuthMessageResponse(ok: true, message: "Signed in with passkey.", passkeysAvailable: true)
         }
@@ -7071,7 +6817,8 @@ private final class WebDashboardSecurityController {
         )
     }
 
-    func loginPageHTML(passkeysAvailable: Bool) -> String {
+    func loginPageHTML(passkeysAvailable: Bool, developerSignInID: UUID? = nil) -> String {
+        let destinations = DeveloperSignInLinks(id: developerSignInID)
         let passkeyButton = passkeysAvailable ? "<button type=\"button\" id=\"passkey-button\" class=\"secondary\">Sign In With Passkey</button>" : ""
         return pageHTML(
             title: "ShipHook Login",
@@ -7081,10 +6828,10 @@ private final class WebDashboardSecurityController {
               <div class="auth-copy">
                 <div class="auth-eyebrow">Authentication</div>
                 <h1>Login</h1>
-                <p class="auth-lead">Sign in to manage repositories, releases, and build automation.</p>
+                <p class="auth-lead">\(developerSignInID == nil ? "Sign in to manage repositories, releases, and build automation." : "Sign in with your ShipHook account to connect the Mac app.")</p>
               </div>
               <section class="auth-section auth-section-accent">
-                <form id="login-form" method="post" action="/api/auth/login">
+                <form id="login-form" method="post" action="\(destinations.login)">
                   <label>Username<input name="username" value="" autocomplete="username"></label>
                   <label>Password<input type="password" name="password" autocomplete="current-password"></label>
                   <div class="auth-actions">
@@ -7099,18 +6846,28 @@ private final class WebDashboardSecurityController {
               const statusNode = document.getElementById('status');
               document.getElementById('login-form').addEventListener('submit', async event => {
                 event.preventDefault();
-                const form = new FormData(event.currentTarget);
-                const response = await fetch('/api/auth/login', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(Object.fromEntries(form.entries()))
-                });
-                const payload = await response.json();
-                if (!response.ok || payload.ok === false) {
-                  statusNode.textContent = payload.error || 'Login failed.';
-                  return;
+                const form = event.currentTarget;
+                const button = form.querySelector('button[type="submit"]');
+                if (button.disabled) return;
+                button.disabled = true;
+                statusNode.textContent = 'Signing in…';
+                try {
+                  const response = await fetch('/api/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(Object.fromEntries(new FormData(form).entries()))
+                  });
+                  const payload = await response.json();
+                  if (!response.ok || payload.ok === false) {
+                    statusNode.textContent = payload.error || 'Login failed.';
+                    return;
+                  }
+                  window.location.href = payload.requiresPasswordChange ? '\(destinations.passwordChange)' : '\(destinations.returnTo)';
+                } catch {
+                  statusNode.textContent = 'Could not reach ShipHook. Try signing in again.';
+                } finally {
+                  button.disabled = false;
                 }
-                window.location.href = payload.requiresPasswordChange ? '/security?force-password=1' : '/';
               });
               const passkeyButton = document.getElementById('passkey-button');
               if (passkeyButton) {
@@ -7148,7 +6905,7 @@ private final class WebDashboardSecurityController {
                     statusNode.textContent = finishPayload.error || 'Passkey login failed.';
                     return;
                   }
-                  window.location.href = '/';
+                  window.location.href = '\(destinations.returnTo)';
                 });
               }
               function base64URLToBuffer(value) {
@@ -7163,6 +6920,93 @@ private final class WebDashboardSecurityController {
                 return btoa(binary).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/g, '');
               }
             </script>
+            """
+        )
+    }
+
+    func developerSetupApprovalHTML(id: UUID, username: String, setup: DeveloperProjectSetup, signing: WebDashboardSnapshot.Global) -> String {
+        let identities = signing.availableSigningIdentities.filter(\.isRecommendedForSparkle).map(\.commonName)
+        func options(_ values: [String], automatic: String) -> String {
+            "<option value=\"\">\(automatic)</option>" + values.map {
+                "<option value=\"\(escapeHTML($0))\">\(escapeHTML($0))</option>"
+            }.joined()
+        }
+        return pageHTML(title: "Add project to ShipHook", body: """
+        <div class="card auth-card">
+          \(mastheadHTML())
+          <div class="auth-copy">
+            <h1>Add project to ShipHook</h1>
+            <p class="auth-lead">Signed in as @\(escapeHTML(username)). Match <strong>\(id.uuidString.prefix(6))</strong> with the code in the Mac app.</p>
+          </div>
+          <section class="auth-section auth-section-accent">
+            <p><strong>\(escapeHTML(setup.slug))</strong> · \(escapeHTML(setup.branch)) · \(escapeHTML(setup.scheme))</p>
+            <p class="note">Allow ShipHook to clone this branch, inspect its Xcode project, and run its build steps on the build Mac when you request a build.</p>
+            <form method="post" action="/developer/connect/approve">
+              <input type="hidden" name="id" value="\(id.uuidString)">
+              <p class="note">You can build a private preview as soon as setup finishes. Distribution uses the build Mac’s Developer ID and notarization credentials.</p>
+              <details>
+                <summary>Build and release options</summary>
+                <label>Signing identity <select name="identity">\(options(identities, automatic: "Choose automatically"))</select></label>
+                <label>Notarization profile <select name="profile">\(options(signing.availableNotarizationProfiles, automatic: "Choose automatically"))</select></label>
+                <label><input type="checkbox" name="publish" value="yes" checked style="width:auto"> Allow manual GitHub releases</label>
+                <label><input type="checkbox" name="sparkle" value="yes" style="width:auto"> Publish Sparkle feeds for this app</label>
+                <label><input type="checkbox" name="archive" value="yes" checked style="width:auto"> Allow private Xcode archive uploads when signing is ready</label>
+                <label><input type="checkbox" name="workingCopy" value="yes" style="width:auto"> Allow running uncommitted source on the build Mac</label>
+              </details>
+              <div class="auth-actions"><button type="submit">Add Project</button></div>
+            </form>
+          </section>
+        </div>
+        """)
+    }
+
+    func developerSignInApprovalHTML(id: UUID, username: String, projects: [(id: String, name: String, slug: String)]) -> String {
+        guard !projects.isEmpty else {
+            return developerSignInMessageHTML(
+                title: "Add a project to ShipHook",
+                detail: "Add an Xcode app on the build Mac, then reload this page to choose it."
+            )
+        }
+        let options = projects.map { project in
+            "<option value=\"\(escapeHTML(project.id))\">\(escapeHTML(project.name)) · \(escapeHTML(project.slug))</option>"
+        }.joined()
+        let placeholder = projects.count > 1 ? "<option value=\"\" disabled selected>Choose a project</option>" : ""
+        return pageHTML(
+            title: "Connect ShipHook Developer",
+            body: """
+            <div class="card auth-card">
+              \(mastheadHTML())
+              <div class="auth-copy">
+                <h1>Connect ShipHook Developer</h1>
+                <p class="auth-lead">Signed in as @\(escapeHTML(username)). Match <strong>\(id.uuidString.prefix(6))</strong> with the code in the Mac app.</p>
+              </div>
+              <section class="auth-section auth-section-accent">
+                <form method="post" action="/developer/connect/approve">
+                  <input type="hidden" name="id" value="\(id.uuidString)">
+                  <label>Project <select name="project" required>\(placeholder)\(options)</select></label>
+                  <p class="note">This connection can request private test builds and download their results for the selected project.</p>
+                  <label><input type="checkbox" name="publish" value="yes" style="width:auto"> Allow publishing beta and stable releases</label>
+                  <label><input type="checkbox" name="archive" value="yes" style="width:auto"> Allow archive uploads when enabled for this project</label>
+                  <label><input type="checkbox" name="workingCopy" value="yes" style="width:auto"> Allow running uncommitted source on the build Mac</label>
+                  <div class="auth-actions"><button type="submit">Connect App</button></div>
+                </form>
+              </section>
+            </div>
+            """
+        )
+    }
+
+    func developerSignInMessageHTML(title: String, detail: String) -> String {
+        pageHTML(
+            title: title,
+            body: """
+            <div class="card auth-card">
+              \(mastheadHTML())
+              <div class="auth-copy">
+                <h1>\(escapeHTML(title))</h1>
+                <p class="auth-lead">\(escapeHTML(detail))</p>
+              </div>
+            </div>
             """
         )
     }
@@ -7199,7 +7043,8 @@ private final class WebDashboardSecurityController {
         return "<div class=\"audit-list\">\(items)</div>"
     }
 
-    func securityPageHTML(forcePassword: Bool, currentUsername: String) -> String {
+    func securityPageHTML(forcePassword: Bool, currentUsername: String, developerSignInID: UUID? = nil) -> String {
+        let destinations = DeveloperSignInLinks(id: developerSignInID)
         let passkeyList = settings.passkeys.isEmpty
             ? "<p class=\"note\">No passkeys registered yet.</p>"
             : "<ul>" + settings.passkeys
@@ -7288,8 +7133,8 @@ private final class WebDashboardSecurityController {
                 });
                 const result = await response.json();
                 statusNode.textContent = result.message || result.error || '';
-                if (result.message && \(forcePassword ? "true" : "false")) {
-                  window.location.href = '/';
+                if (response.ok && result.ok && \(forcePassword ? "true" : "false")) {
+                  window.location.href = '\(destinations.returnTo)';
                 }
               });
               document.getElementById('invite-admin-form').addEventListener('submit', async event => {
@@ -7455,10 +7300,7 @@ private final class WebDashboardSecurityController {
         return """
         <div class="auth-masthead">
           <div class="auth-masthead-brand">
-            <picture>
-              <source media="(prefers-color-scheme: dark)" srcset="/assets/glyph-dark.png">
-              <img class="auth-glyph" src="/assets/glyph-light.png" alt="">
-            </picture>
+            \(WebDashboardBrand.glyph(cssClass: "auth-glyph"))
             <h1 class="auth-wordmark">ShipHook</h1>
           </div>
           \(versionHTML)
@@ -7475,72 +7317,54 @@ private final class WebDashboardSecurityController {
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <meta name="robots" content="noindex,nofollow,noarchive">
           <title>\(title)</title>
+          \(WebDashboardBrand.favicon)
           <style>
-            :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-            body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: radial-gradient(circle at top left, rgba(255,135,91,0.12), transparent 28%), radial-gradient(circle at 88% 10%, rgba(77,184,255,0.10), transparent 24%), linear-gradient(180deg, #0f131b, #151c28); color: #f5f7fb; padding: 16px; }
-            .card { width: min(680px, calc(100vw - 32px)); padding: 28px; border-radius: 24px; background: rgba(16, 21, 30, 0.94); border: 1px solid rgba(255,255,255,0.08); box-shadow: 0 24px 64px rgba(0,0,0,0.32); }
-            .auth-card { overflow: hidden; display: grid; gap: 18px; backdrop-filter: blur(14px); }
-            .auth-masthead { position: relative; overflow: hidden; display: flex; align-items: center; justify-content: space-between; gap: 16px; border-radius: 18px; padding: 16px 18px; margin-bottom: 18px; border: 1px solid rgba(255,255,255,0.08); background: linear-gradient(135deg, rgba(255,135,91,0.14), rgba(77,184,255,0.05) 52%, rgba(255,224,130,0.06)), rgba(25, 31, 42, 0.92); }
-            .auth-masthead-brand { display: inline-flex; align-items: center; gap: 12px; min-width: 0; }
-            .auth-glyph { width: 34px; height: 34px; object-fit: contain; }
-            .auth-wordmark { margin: 0; font: 600 32px/0.92 "Iowan Old Style", "Palatino Linotype", serif; letter-spacing: -0.03em; }
-            .auth-masthead-version { flex: 0 0 auto; color: rgba(245,247,251,0.48); font: 500 12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: 0.02em; white-space: nowrap; }
-            .auth-copy { display: grid; gap: 10px; margin-bottom: 2px; }
-            .auth-eyebrow { color: rgba(245,247,251,0.50); font: 600 11px/1 var(--font-mono, ui-monospace, monospace); letter-spacing: 0.14em; text-transform: uppercase; }
-            .auth-copy h1 { margin: 0; font: 600 34px/0.95 "Iowan Old Style", "Palatino Linotype", serif; letter-spacing: -0.03em; }
-            .auth-lead { margin: 0; font-size: 15px; color: rgba(245,247,251,0.72); max-width: 46ch; }
-            h1, h2 { margin: 0 0 12px; }
-            p, li { color: rgba(245,247,251,0.76); line-height: 1.5; }
-            form, section { display: grid; gap: 14px; margin-top: 0; }
-            label { display: grid; gap: 6px; font-weight: 600; }
-            input { border-radius: 12px; border: 1px solid rgba(255,255,255,0.10); background: rgba(255,255,255,0.05); color: inherit; padding: 12px 14px; }
-            button, a { display: inline-flex; align-items: center; justify-content: center; border-radius: 12px; border: 1px solid rgba(255,255,255,0.10); background: linear-gradient(135deg, rgba(255,135,91,0.28), rgba(255,135,91,0.12)); color: inherit; padding: 11px 14px; text-decoration: none; cursor: pointer; }
-            button.secondary, a.secondary { background: rgba(255,255,255,0.05); }
-            button.warn, a.warn { border-color: rgba(255,109,122,0.24); background: linear-gradient(135deg, rgba(255,109,122,0.20), rgba(255,109,122,0.08)); }
-            .toolbar { display: flex; gap: 10px; margin: -2px 0 4px; }
-            .auth-section { padding: 18px; border-radius: 18px; border: 1px solid rgba(255,255,255,0.08); background: linear-gradient(180deg, rgba(255,255,255,0.04), rgba(255,255,255,0.02)); }
-            .auth-section-accent { background: linear-gradient(180deg, rgba(255,135,91,0.10), rgba(77,184,255,0.04) 68%, rgba(255,255,255,0.02)); }
-            .auth-section h2 { margin-bottom: 10px; font: 700 20px/1.05 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: -0.02em; }
-            .auth-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
-            .auth-footnote { margin-top: -4px; }
-            .status { min-height: 1.4em; margin-top: 2px; color: #ffbe55; font-weight: 600; }
-            .note, code { color: rgba(245,247,251,0.62); }
-            .note.strong { color: rgba(245,247,251,0.88); }
-            .invite-output { display: grid; gap: 10px; }
-            .invite-card { margin-top: 6px; padding: 14px; border-radius: 14px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.04); display: grid; gap: 6px; word-break: break-word; }
-            .admin-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
-            .admin-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-radius: 14px; border: 1px solid rgba(255,255,255,0.06); background: rgba(255,255,255,0.03); }
-            .admin-row-copy { display: grid; gap: 4px; min-width: 0; }
-            .admin-row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-            .admin-row-actions button { padding: 9px 12px; }
-            .audit-list { display: grid; gap: 10px; }
-            .audit-entry { padding: 12px 14px; border-radius: 14px; border: 1px solid rgba(255,255,255,0.06); background: rgba(255,255,255,0.03); display: grid; gap: 4px; }
-            .audit-entry-main { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+            \(WebDashboardBrand.css)
+            * { box-sizing: border-box; }
+            :root { font: 14px/1.5 var(--font-body); }
+            body { margin: 0; min-height: 100dvh; display: grid; place-items: center; background: var(--bg); color: var(--text); padding: 16px; }
+            .card { width: min(680px, 100%); padding: 20px; border-radius: var(--surface-radius); border: 1px solid var(--line); background: var(--surface); }
+            .auth-card { display: grid; gap: 14px; }
+            .auth-masthead { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line); padding-bottom: 12px; margin-bottom: 5px; }
+            .auth-masthead-brand { display: flex; align-items: center; gap: 8px; }
+            .auth-glyph { display: block; width: 26px; height: 26px; object-fit: contain; }
+            .auth-wordmark { margin: 0; font: 700 24px/1 var(--font-display); letter-spacing: -.04em; }
+            .auth-masthead-version { flex: none; color: var(--muted); font-size: 12px; white-space: nowrap; }
+            .auth-copy { display: grid; gap: 6px; }
+            .auth-eyebrow { margin: 0; color: var(--muted); font: 12px/1.2 var(--font-mono); }
+            .auth-copy h1 { margin: 0; font: 700 31px/1.08 var(--font-display); letter-spacing: -.045em; }
+            .auth-lead { margin: 0; max-width: 50ch; }
+            h1, h2 { margin: 0 0 10px; font-family: var(--font-display); }
+            p, li, .note, code { color: var(--muted); overflow-wrap: anywhere; }
+            .note.strong { color: var(--text); }
+            form, section { display: grid; gap: 10px; margin: 0; }
+            label { display: grid; gap: 4px; font-weight: 650; }
+            button, input { font: inherit; accent-color: var(--accent); }
+            input { min-width: 0; border-radius: var(--control-radius); border: 1px solid var(--line-strong); background: var(--bg); color: var(--text); padding: 8px 9px; }
+            :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+            button, a { display: inline-flex; align-items: center; justify-content: center; border-radius: var(--control-radius); border: 1px solid var(--line); background: var(--surface); color: var(--text); padding: 8px 10px; text-decoration: none; font-weight: 650; cursor: pointer; }
+            button[type="submit"] { background: var(--action); border-color: var(--action); color: var(--action-ink); }
+            button[type="submit"]:hover { background: var(--action-hover); border-color: var(--action-hover); }
+            button.secondary, a.secondary { background: var(--well); color: var(--text); }
+            button.warn, a.warn { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 36%, var(--line)); background: var(--surface); }
+            button:disabled { opacity: .58; cursor: default; }
+            .toolbar, .auth-actions, .admin-row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+            .auth-section { padding-top: 11px; border-top: 1px solid var(--line); }
+            .auth-section h2 { margin: 0; font: 700 19px/1.15 var(--font-display); letter-spacing: -.035em; }
+            .auth-footnote { margin: 0; }
+            .status { min-height: 1.4em; margin: 0; color: var(--warning); font-weight: 650; }
+            .invite-output, .admin-list, .audit-list { display: grid; gap: 4px; }
+            .invite-card { padding: 8px 10px; border-radius: var(--control-radius); border: 1px solid var(--line); background: var(--selected); display: grid; gap: 4px; overflow-wrap: anywhere; }
+            .admin-list { list-style: none; padding: 0; margin: 0; }
+            .admin-row { display: flex; align-items: center; justify-content: space-between; gap: 7px; }
+            .admin-row, .audit-entry { padding: 8px 0; border-top: 1px solid var(--line); }
+            .admin-row-copy, .audit-entry { display: grid; gap: 3px; min-width: 0; }
+            .audit-entry-main { display: flex; align-items: center; justify-content: space-between; gap: 7px; }
             ul { padding-left: 18px; }
-            @media (prefers-color-scheme: light) {
-              body { background: linear-gradient(180deg, #edf2f7, #dfe8f3); color: #132033; }
-              .card { background: rgba(255,255,255,0.94); border-color: rgba(19,32,51,0.10); }
-              .auth-masthead { border-color: rgba(33,49,76,0.10); background: linear-gradient(135deg, rgba(255,135,91,0.14), rgba(77,184,255,0.05) 52%, rgba(255,224,130,0.06)), rgba(252,253,255,0.94); }
-              .auth-masthead-version { color: rgba(19,32,51,0.44); }
-              .auth-eyebrow { color: rgba(19,32,51,0.46); }
-              .auth-lead { color: rgba(19,32,51,0.70); }
-              p, li, .note, code { color: rgba(19,32,51,0.70); }
-              input { background: rgba(19,32,51,0.04); border-color: rgba(19,32,51,0.12); color: #132033; }
-              button.secondary, a.secondary { background: rgba(19,32,51,0.04); }
-              button.warn, a.warn { border-color: rgba(209,78,92,0.20); background: linear-gradient(135deg, rgba(209,78,92,0.16), rgba(209,78,92,0.06)); }
-              .auth-section { background: linear-gradient(180deg, rgba(19,32,51,0.03), rgba(19,32,51,0.02)); border-color: rgba(19,32,51,0.08); }
-              .auth-section-accent { background: linear-gradient(180deg, rgba(216,106,56,0.10), rgba(34,123,189,0.04) 68%, rgba(19,32,51,0.02)); }
-              .invite-card { background: rgba(19,32,51,0.04); border-color: rgba(19,32,51,0.08); }
-              .admin-row { background: rgba(19,32,51,0.03); border-color: rgba(19,32,51,0.08); }
-              .audit-entry { background: rgba(19,32,51,0.03); border-color: rgba(19,32,51,0.08); }
-            }
-            @media (max-width: 720px) {
-              .card { width: min(680px, calc(100vw - 20px)); padding: 18px; border-radius: 20px; }
-              .auth-copy h1 { font-size: 29px; }
-              .auth-masthead { padding: 14px 15px; }
-              .auth-section { padding: 14px; }
-              .toolbar, .auth-actions { grid-template-columns: 1fr; }
-              .toolbar, .auth-actions { display: grid; }
+            @media (max-width: 540px) {
+              body { padding: 10px; }
+              .card { padding: 14px; }
+              .auth-copy h1 { font-size: 26px; }
               .admin-row { align-items: stretch; flex-direction: column; }
               .admin-row-actions { width: 100%; }
             }
@@ -7653,12 +7477,12 @@ private final class WebDashboardSecurityController {
         return "\(scheme)://\(host)"
     }
 
-    private func createSessionLocked(username: String, secure: Bool) -> String {
+    private func createSessionLocked(username: String, request: HttpRequest) -> String {
         pruneExpiredSessionsLocked()
         let token = randomData(length: 32).base64URLEncodedString()
         let expiry = Date().addingTimeInterval(TimeInterval(max(1, settings.sessionDurationHours)) * 3600)
         sessions[token] = Session(id: token, username: username, expiresAt: expiry)
-        pendingCookieHeader = cookieHeader(value: token, expiresAt: expiry, secure: secure)
+        pendingCookieHeaders[ObjectIdentifier(request)] = cookieHeader(value: token, expiresAt: expiry, secure: isSecureRequest(request))
         return token
     }
 
@@ -7750,15 +7574,15 @@ private final class WebDashboardSecurityController {
         return try? JSONDecoder.webDashboard.decode(StoredSettings.self, from: data)
     }
 
-    private func appendAuditEntryLocked(username: String?, action: String, detail: String?, request: HttpRequest) {
+    private func appendAuditEntryLocked(username: String?, action: String, detail: String?, request: HttpRequest?) {
         let entry = AuditEntry(
             id: UUID().uuidString.lowercased(),
             occurredAt: Date(),
             username: username,
             action: action,
             detail: detail,
-            remoteAddress: remoteAddress(for: request),
-            userAgent: request.headers["user-agent"]
+            remoteAddress: request.flatMap { remoteAddress(for: $0) },
+            userAgent: request?.headers["user-agent"]
         )
         auditEntries.insert(entry, at: 0)
         if auditEntries.count > 500 {
@@ -7793,7 +7617,15 @@ private final class WebDashboardSecurityController {
         let salt = randomData(length: 16)
         let iterations = 310_000
         let saltString = salt.base64URLEncodedString()
-        let hashString = generatePasswordHash ? Self.derivePasswordHash(password: password, salt: salt, iterations: iterations, algorithm: .pbkdf2SHA256).base64URLEncodedString() : nil
+        let hashString: String?
+        if generatePasswordHash {
+            guard let hash = Self.derivePasswordHash(password: password, salt: salt, iterations: iterations, algorithm: .pbkdf2SHA256) else {
+                throw SecurityError.invalidInput("The password could not be stored. Try again.")
+            }
+            hashString = hash.base64URLEncodedString()
+        } else {
+            hashString = nil
+        }
 
         if let index = settings.admins.firstIndex(where: { $0.username.caseInsensitiveCompare(username) == .orderedSame }) {
             settings.admins[index].passwordSalt = generatePasswordHash ? saltString : nil
@@ -7949,6 +7781,26 @@ private final class WebDashboardSecurityController {
     }
 
     private func bearerUsernameLocked(request: HttpRequest, requiringScope scope: String?) -> String? {
+        guard let index = bearerTokenIndexLocked(request: request) else { return nil }
+        let token = settings.apiTokens[index]
+        guard token.repositoryID == nil else { return nil }
+        if let scope, !Self.token(token, allows: scope) { return nil }
+        markTokenUsedLocked(index)
+        return token.username
+    }
+
+    func developerAccess(request: HttpRequest) -> (repositoryID: String, canPublish: Bool, canImportArchive: Bool, canRunWorkingCopy: Bool, tokenID: String, username: String)? {
+        queue.sync {
+            guard let index = bearerTokenIndexLocked(request: request) else { return nil }
+            let token = settings.apiTokens[index]
+            guard let repositoryID = token.repositoryID, let scopes = token.scopes,
+                  scopes.contains("developer-test") else { return nil }
+            markTokenUsedLocked(index)
+            return (repositoryID, scopes.contains("developer-publish"), scopes.contains("developer-archive"), scopes.contains("developer-worktree"), token.id, token.username)
+        }
+    }
+
+    private func bearerTokenIndexLocked(request: HttpRequest) -> Int? {
         guard let header = request.headers["authorization"] ?? request.headers["Authorization"] else {
             return nil
         }
@@ -7968,25 +7820,27 @@ private final class WebDashboardSecurityController {
         if let expiresAt = token.expiresAt, expiresAt <= Date() {
             return nil
         }
-        if let scope, !Self.token(token, allows: scope) {
-            return nil
-        }
-        settings.apiTokens[index].lastUsedAt = Date()
+        return index
+    }
+
+    private func markTokenUsedLocked(_ index: Int) {
+        let now = Date()
+        if let last = settings.apiTokens[index].lastUsedAt, now.timeIntervalSince(last) < 60 { return }
+        settings.apiTokens[index].lastUsedAt = now
         try? persistSettingsLocked()
-        return settings.apiTokens[index].username
     }
 
     private static func normalizedTokenScopes(_ rawScopes: [String]?) -> [String]? {
         guard let rawScopes else {
             return nil
         }
-        let allowedScopes = Set(["status", "files", "build", "pull", "admin", "tokens"])
+        let allowedScopes = Set(["status", "files", "build", "pull", "admin", "tokens", "developer-test", "developer-publish", "developer-archive", "developer-worktree"])
         let scopes = Set(
             rawScopes
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
                 .filter { allowedScopes.contains($0) }
         )
-        return scopes.isEmpty ? nil : scopes.sorted()
+        return scopes.sorted()
     }
 
     private static func expiryDate(explicit: Date?, days: Int?) -> Date? {
@@ -8052,7 +7906,8 @@ private final class WebDashboardSecurityController {
         return "\(origin)/?invite=\(token)"
     }
 
-    private static func derivePasswordHash(password: String, salt: Data, iterations: Int, algorithm: PasswordAlgorithm) -> Data {
+    private static func derivePasswordHash(password: String, salt: Data, iterations: Int, algorithm: PasswordAlgorithm) -> Data? {
+        guard iterations > 0 else { return nil }
         switch algorithm {
         case .legacyIteratedSHA256:
             var input = Data(password.utf8) + salt
@@ -8061,48 +7916,35 @@ private final class WebDashboardSecurityController {
             }
             return input
         case .pbkdf2SHA256:
-            return pbkdf2SHA256(password: Data(password.utf8), salt: salt, iterations: iterations, keyLength: 32)
+            return pbkdf2SHA256(password: password, salt: salt, iterations: iterations)
         }
     }
 
     private func verifyPassword(_ password: String, record: PasswordRecord) -> Bool {
         guard let salt = try? Data(base64URLString: record.salt),
-              let stored = try? Data(base64URLString: record.hash) else {
+              let stored = try? Data(base64URLString: record.hash),
+              let candidate = Self.derivePasswordHash(password: password, salt: salt, iterations: record.iterations, algorithm: record.algorithm) else {
             return false
         }
-        let candidate = Self.derivePasswordHash(password: password, salt: salt, iterations: record.iterations, algorithm: record.algorithm)
         return constantTimeEquals(candidate, stored)
     }
 
-    private static func pbkdf2SHA256(password: Data, salt: Data, iterations: Int, keyLength: Int) -> Data {
-        let hmacLength = 32
-        let blockCount = Int(ceil(Double(keyLength) / Double(hmacLength)))
-        let key = SymmetricKey(data: password)
-        var derived = Data()
-
-        for blockIndex in 1...blockCount {
-            var saltBlock = salt
-            saltBlock.append(UInt8((blockIndex >> 24) & 0xff))
-            saltBlock.append(UInt8((blockIndex >> 16) & 0xff))
-            saltBlock.append(UInt8((blockIndex >> 8) & 0xff))
-            saltBlock.append(UInt8(blockIndex & 0xff))
-
-            var u = Data(HMAC<SHA256>.authenticationCode(for: saltBlock, using: key))
-            var t = u
-
-            if iterations > 1 {
-                for _ in 2...iterations {
-                    u = Data(HMAC<SHA256>.authenticationCode(for: u, using: key))
-                    for index in t.indices {
-                        t[index] ^= u[index]
-                    }
-                }
+    private static func pbkdf2SHA256(password: String, salt: Data, iterations: Int) -> Data? {
+        guard let rounds = UInt32(exactly: iterations), !salt.isEmpty else { return nil }
+        let passwordBytes = password.utf8CString
+        let keyLength = 32
+        var derived = [UInt8](repeating: 0, count: keyLength)
+        let status = passwordBytes.withUnsafeBufferPointer { passwordBuffer in
+            salt.withUnsafeBytes { saltBuffer in
+                CCKeyDerivationPBKDF(
+                    CCPBKDFAlgorithm(kCCPBKDF2),
+                    passwordBuffer.baseAddress, passwordBuffer.count - 1,
+                    saltBuffer.bindMemory(to: UInt8.self).baseAddress, saltBuffer.count,
+                    CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), rounds, &derived, keyLength
+                )
             }
-
-            derived.append(t)
         }
-
-        return derived.prefix(keyLength)
+        return status == kCCSuccess ? Data(derived) : nil
     }
 
     private func constantTimeEquals(_ lhs: Data, _ rhs: Data) -> Bool {

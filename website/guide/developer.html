@@ -1,0 +1,70 @@
+<p class="lede">Use ShipHook Developer as a Git client for your Mac app. Review and commit changes, run your unpushed working copy on the build Mac, or hand off an archive from Xcode.</p>
+
+<h2 id="connect">Connect your checkout</h2>
+<ol>
+  <li>Build and run the <strong>ShipHook Developer</strong> scheme from the <a href="https://github.com/maxhewett/ShipHook">ShipHook source repository</a> on macOS 26 or later. Ask your build Mac administrator for the <a href="/wiki/dashboard/#remote-access">dashboard address</a> and access to a dashboard account. The build Mac also needs GitHub access if the repository is private.</li>
+  <li>For a new project, enter the dashboard address and click <strong>Add Server</strong>. Click <strong>Choose Checkout…</strong> and select the local GitHub checkout you use in Xcode. Review the release branch and shared Xcode scheme, then click <strong>Add Project</strong>.</li>
+  <li>Sign in to ShipHook in the browser and match the displayed code to the one in the Mac app. Open <strong>Build and release options</strong> to review signing, publishing, archive upload and working-copy access. Click <strong>Add Project</strong> in the browser and wait for the build Mac to prepare the checkout.</li>
+  <li>For a project already configured on the build Mac, choose <strong>Connect an Existing Project…</strong> and <strong>Sign In with Browser</strong>. Match the code, select the project, and click <strong>Connect App</strong>. Back in the app, click <strong>Open Checkout…</strong> and choose the matching local repository.</li>
+</ol>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/developer-setup.png"><img src="/assets/media/developer-setup.png" width="1680" height="1168" alt="Set Up a Project showing the server address, GitHub checkout, release branch, Xcode scheme and Add Project button" loading="lazy"></a>
+  <figcaption>Review the repository, branch and Xcode scheme before adding the project.</figcaption>
+</figure>
+<p>If your administrator provided a project token, choose <strong>Use a developer token</strong> on the existing-project connection screen. The app keeps credentials in Keychain. Use the project switcher at the top of the sidebar or <kbd>⇧⌘O</kbd> to return to a saved checkout.</p>
+
+<h2 id="git">Review changes and work with Git</h2>
+<ol>
+  <li>Open <strong>Working Copy</strong> in the sidebar. Select a staged or unstaged file to preview the change. Filter by name if the list is long. Use <strong>Stage File</strong> or <strong>Stage Hunk</strong> to add the whole file or a single change to the next commit.</li>
+  <li>Enter a subject and optional commit body, then click <strong>Commit</strong> to record the staged changes locally. Use the toolbar to fetch, pull, push or stash when ready.</li>
+  <li>Open <strong>History</strong> or select a branch in the sidebar. Select a commit, then use <strong>Overview</strong>, <strong>Changes</strong> or <strong>Files</strong> to inspect it. Open <strong>Pull Requests</strong> for review and check status from your local GitHub CLI session.</li>
+</ol>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/developer.png"><img src="/assets/media/developer.png" width="1680" height="1168" alt="Working Copy showing staged README changes, an unstaged Swift file and its inline diff" loading="lazy"></a>
+  <figcaption>The Working Copy view groups staged and unstaged files and previews the selected diff.</figcaption>
+</figure>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/developer-history.png"><img src="/assets/media/developer-history.png" width="1680" height="1168" alt="Git History showing the commit graph, current branch and selected commit details" loading="lazy"></a>
+  <figcaption>Select a commit in History to view its details, changes and file tree.</figcaption>
+</figure>
+
+<h2 id="working-copy">Build and run without pushing</h2>
+<p><strong>Run Working Copy</strong> sends a snapshot of the files on your development Mac. It includes staged changes, unstaged changes, and non-ignored untracked files. The build Mac applies the snapshot to an isolated checkout, signs and notarises the app, and returns a private ZIP. Developer downloads and opens the app on your Mac.</p>
+<ol>
+  <li>On the build Mac, configure a <a href="/wiki/signing/">Developer ID Application identity and notarisation profile</a> for the project. Fetch from <code>origin</code> on your development Mac so the checkout has a pushed ancestor on a branch that ShipHook can build. That ancestor can be on the release branch even when you are working on a local feature branch.</li>
+  <li>Click the play button in the Developer toolbar or press <kbd>⌘R</kbd>. If the toolbar shows <strong>Approve Run in your browser</strong>, match the sign-in code, choose the same project, and select <strong>Allow running uncommitted source on the build Mac</strong>. Finish the browser approval and start Run again.</li>
+  <li>Click the project status next to the play button to open the job log. When the app launches, use the square <strong>Stop Run</strong> button or <kbd>⌘.</kbd> to quit that instance. Use <strong>Build Activity → Download App…</strong> to save a copy of the private ZIP while the build is retained.</li>
+</ol>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/developer-result.png"><img src="/assets/media/developer-result.png" width="1680" height="1168" alt="Build Activity showing a completed Run Working Copy job, signing log and Download App button" loading="lazy"></a>
+  <figcaption>Build Activity shows the working-copy job, its build log and the private download.</figcaption>
+</figure>
+<aside class="callout"><strong>Working-copy access runs project code</strong><p>Grant this permission only to people you trust to run their modified build scripts on the build Mac. Keep secrets and local configuration ignored by Git so they stay out of the snapshot. Run needs a full checkout, and changes to submodules must be pushed before running.</p></aside>
+<p>The patch can be up to 12 MiB before encoding. A proxy in front of the dashboard must accept roughly 17 MiB for the encoded Run request. See <a href="/wiki/troubleshooting/#working-copy">working-copy troubleshooting</a> if the toolbar is disabled or the upload fails.</p>
+
+<h2 id="private-test">Test a pushed commit</h2>
+<p>Open <strong>Build &amp; Release</strong> with a matching checkout on an enabled test branch. Select a commit that is on <code>origin</code> and choose an action.</p>
+<dl>
+  <dt>Build Preview</dt><dd>Returns a private, ad hoc signed ZIP. This is useful before Developer ID and notarisation are configured.</dd>
+  <dt>Build for Testing</dt><dd>Returns a private Developer ID signed and notarised ZIP. Open <strong>Build Activity</strong> and choose <strong>Download App…</strong> when the job completes.</dd>
+</dl>
+<p>The release branch can be tested by default. An administrator can allow other branches in the repository’s build settings.</p>
+
+<h2 id="archive">Hand off an Xcode archive</h2>
+<ol>
+  <li>On the build Mac, set <strong>Bundle Identifier for Archive Imports</strong> for the app, configure Developer ID and notarisation, and enable archive uploads when approving the Developer connection.</li>
+  <li>Link the local checkout in Developer and open <strong>Xcode Archives</strong>. Under <strong>Xcode Integration</strong>, click <strong>Enable Xcode Handoff</strong> or choose <strong>Enable for Scheme…</strong> if there is more than one option.</li>
+  <li>In Xcode, select the scheme shown in Developer and choose <strong>Product → Archive</strong>. Developer opens with the resulting archive. Click <strong>Send Archive for Testing</strong> to export and notarise it on the build Mac. You can also click <strong>Choose Archive…</strong> to import an existing <code>.xcarchive</code>.</li>
+</ol>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/developer-xcode.png"><img src="/assets/media/developer-xcode.png" width="1680" height="1168" alt="Xcode Archives showing Choose Archive and Enable Xcode Handoff for the shared Tidal Notes scheme" loading="lazy"></a>
+  <figcaption>Enable the handoff once for the app’s Archive scheme. Then run Archive in Xcode.</figcaption>
+</figure>
+<p>ShipHook adds an Archive post-action to the selected scheme. For an automatically generated app scheme, it creates a personal <strong>ShipHook Archive</strong> scheme. Review shared scheme changes before committing them. The build Mac verifies the archive’s bundle identifier and team. Uploads accept up to 512 MiB per archive in 2 MiB chunks.</p>
+
+<h2 id="release">Publish beta or stable</h2>
+<ol>
+  <li>In <strong>Build &amp; Release</strong>, select the current pushed commit on the configured release branch. Make sure the connection has publication permission.</li>
+  <li>Choose <strong>Publish Beta…</strong> or <strong>Publish Stable…</strong> and confirm the destination and commit. Refresh and select the new tip if someone pushes to the release branch before the build starts.</li>
+  <li>Check job status in <strong>Build Activity</strong> or in the <a href="/wiki/dashboard/">web dashboard</a>. ShipHook publishes to GitHub Releases and updates Sparkle when the project is configured to publish feeds.</li>
+</ol>

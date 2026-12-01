@@ -19,6 +19,10 @@ struct ConfigStore {
         return base.appendingPathComponent("ShipHook", isDirectory: true)
     }
 
+    var managedCheckoutsDirectory: URL {
+        appSupportDirectory.appendingPathComponent("Managed Checkouts", isDirectory: true)
+    }
+
     var configURL: URL {
         appSupportDirectory.appendingPathComponent("config.json")
     }

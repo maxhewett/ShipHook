@@ -29,6 +29,7 @@ struct GitHubReleaseSummary: Identifiable, Equatable, Hashable {
     var publishedAt: Date?
     var htmlURL: URL?
     var author: Author?
+    var versionTagPrefix = "v"
 
     var isBeta: Bool {
         isPrerelease || tagName.lowercased().hasSuffix("-beta")
@@ -36,8 +37,8 @@ struct GitHubReleaseSummary: Identifiable, Equatable, Hashable {
 
     var versionLabel: String {
         var version = tagName
-        if version.lowercased().hasPrefix("v") {
-            version.removeFirst()
+        if version.hasPrefix(versionTagPrefix) {
+            version.removeFirst(versionTagPrefix.count)
         }
         if version.lowercased().hasSuffix("-beta") {
             version = String(version.dropLast("-beta".count))
@@ -130,33 +131,26 @@ struct GitHubAPI {
             throw GitHubAPIError.invalidResponse
         }
 
-        let url = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/branches/\(encodedBranch)")!
-        var request = URLRequest(url: url)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("ShipHook", forHTTPHeaderField: "User-Agent")
-        if let token, !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let base = "https://api.github.com/repos/\(owner)/\(repo)"
+        let url = URL(string: "\(base)/branches/\(encodedBranch)")!
+        let (data, response) = try await session.data(for: makeRequest(url: url, token: token))
+        try validateResponse(data: data, response: response)
+        let decoder = JSONDecoder.github
+        var commit = try decoder.decode(BranchResponse.self, from: data).commit
+        while ShipHookFeedCommit.isManaged(commit.commit.message), let parent = commit.parents?.first {
+            guard let url = URL(string: "\(base)/commits/\(parent.sha)") else { throw GitHubAPIError.invalidResponse }
+            let (data, response) = try await session.data(for: makeRequest(url: url, token: token))
+            try validateResponse(data: data, response: response)
+            commit = try decoder.decode(BranchResponse.CommitNode.self, from: data)
         }
-
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw GitHubAPIError.invalidResponse
-        }
-
-        guard (200..<300).contains(http.statusCode) else {
-            let message = String(data: data, encoding: .utf8) ?? "Unknown error"
-            throw GitHubAPIError.unexpectedStatus(http.statusCode, message)
-        }
-
-        let payload = try JSONDecoder.github.decode(BranchResponse.self, from: data)
         return GitHubBranchSnapshot(
-            sha: payload.commit.sha,
-            committedAt: payload.commit.commit.author.date,
-            message: payload.commit.commit.message,
-            htmlURL: URL(string: payload.commit.htmlURL),
-            authorLogin: payload.commit.author?.login,
-            authorAvatarURL: URL(string: payload.commit.author?.avatarURL ?? ""),
-            authorProfileURL: URL(string: payload.commit.author?.htmlURL ?? "")
+            sha: commit.sha,
+            committedAt: commit.commit.author.date,
+            message: commit.commit.message,
+            htmlURL: URL(string: commit.htmlURL),
+            authorLogin: commit.author?.login,
+            authorAvatarURL: URL(string: commit.author?.avatarURL ?? ""),
+            authorProfileURL: URL(string: commit.author?.htmlURL ?? "")
         )
     }
 
@@ -164,19 +158,23 @@ struct GitHubAPI {
         owner: String,
         repo: String,
         token: String?,
-        perPage: Int = 20
+        perPage: Int = 20,
+        tagPrefix: String? = nil
     ) async throws -> [GitHubReleaseSummary] {
         let encodedOwner = owner.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? owner
         let encodedRepo = repo.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? repo
-        let url = URL(string: "https://api.github.com/repos/\(encodedOwner)/\(encodedRepo)/releases?per_page=\(max(1, min(perPage, 100)))")!
+        let url = URL(string: "https://api.github.com/repos/\(encodedOwner)/\(encodedRepo)/releases?per_page=\(tagPrefix == nil ? max(1, min(perPage, 100)) : 100)")!
         var request = makeRequest(url: url, token: token)
         request.httpMethod = "GET"
 
         let (data, response) = try await session.data(for: request)
         try validateResponse(data: data, response: response)
         let payload = try JSONDecoder.github.decode([ReleaseResponse].self, from: data)
-        return payload.map { release in
-            GitHubReleaseSummary(
+        return payload.compactMap { release in
+            if let tagPrefix {
+                guard ShipHookReleaseTag.matches(release.tagName, prefix: tagPrefix) else { return nil }
+            }
+            return GitHubReleaseSummary(
                 id: release.id,
                 tagName: release.tagName,
                 name: release.name ?? release.tagName,
@@ -190,9 +188,10 @@ struct GitHubAPI {
                         avatarURL: URL(string: $0.avatarURL),
                         profileURL: URL(string: $0.htmlURL)
                     )
-                }
+                },
+                versionTagPrefix: tagPrefix ?? "v"
             )
-        }
+        }.prefix(max(1, perPage)).map { $0 }
     }
 
     func commitAuthor(
@@ -337,12 +336,18 @@ private struct BranchResponse: Decodable {
         var htmlURL: String
         var commit: CommitDetails
         var author: User?
+        var parents: [Parent]?
+
+        struct Parent: Decodable {
+            var sha: String
+        }
 
         enum CodingKeys: String, CodingKey {
             case sha
             case htmlURL = "html_url"
             case commit
             case author
+            case parents
         }
     }
 
@@ -452,5 +457,27 @@ private struct RepositoryResponse: Decodable {
         case `private` = "private"
         case fork
         case pushedAt = "pushed_at"
+    }
+}
+
+enum GitHubGitAuthentication {
+    static func environment(owner: String, repository: String, token: String?) -> [String: String] {
+        guard let token, !token.isEmpty, !owner.isEmpty, !repository.isEmpty else {
+            return ["GIT_TERMINAL_PROMPT": "0"]
+        }
+        let scope = "http.https://github.com/\(owner)/\(repository)"
+        let password = Data("x-access-token:\(token)".utf8).base64EncodedString()
+        return [
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_COUNT": "4",
+            "GIT_CONFIG_KEY_0": scope + ".git.extraHeader",
+            "GIT_CONFIG_VALUE_0": "Authorization: Basic \(password)",
+            "GIT_CONFIG_KEY_1": scope + ".git.followRedirects",
+            "GIT_CONFIG_VALUE_1": "false",
+            "GIT_CONFIG_KEY_2": scope + ".extraHeader",
+            "GIT_CONFIG_VALUE_2": "Authorization: Basic \(password)",
+            "GIT_CONFIG_KEY_3": scope + ".followRedirects",
+            "GIT_CONFIG_VALUE_3": "false"
+        ]
     }
 }

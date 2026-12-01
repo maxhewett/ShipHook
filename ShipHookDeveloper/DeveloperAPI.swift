@@ -1,0 +1,251 @@
+import Foundation
+import Security
+
+private final class DeveloperRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+struct DeveloperAPI {
+    private static let session = URLSession(configuration: .ephemeral, delegate: DeveloperRedirectPolicy(), delegateQueue: nil)
+
+    let server: URL
+    let token: String
+
+    init(address: String, token: String) throws {
+        server = try Self.serverURL(address)
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanToken.hasPrefix("shiphook_"), !cleanToken.contains(where: { $0.isWhitespace }) else {
+            throw DeveloperJobError("Enter the developer token created on this server.")
+        }
+        self.token = cleanToken
+    }
+
+    private static func serverURL(_ address: String) throws -> URL {
+        guard let url = ShipHookServerAddress.url(address) else {
+            throw DeveloperJobError("Use HTTPS for a public server, or HTTP with localhost, a private IP address, or a .local hostname.")
+        }
+        return url
+    }
+
+    static func verifyServer(address: String) async throws -> URL {
+        let server = try serverURL(address)
+        let url = server.appendingPathComponent("api/v1/developer/setup")
+        let (data, response) = try await session.data(for: URLRequest(url: url, timeoutInterval: 15))
+        if (response as? HTTPURLResponse)?.statusCode == 404 {
+            throw DeveloperJobError("Update ShipHook on the build Mac to add projects here.")
+        }
+        try validate(response, data: data)
+        guard (try? JSONDecoder().decode(DeveloperServerInfo.self, from: data))?.supportsProjectSetup == true else {
+            throw DeveloperJobError("This address did not return a ShipHook project setup response.")
+        }
+        return server
+    }
+
+    struct BrowserSignIn {
+        let server: URL
+        let challenge: DeveloperSignInChallenge
+
+        var url: URL {
+            var components = URLComponents(url: server.appendingPathComponent("developer/connect"), resolvingAgainstBaseURL: false)!
+            components.queryItems = [URLQueryItem(name: "id", value: challenge.id.uuidString)]
+            return components.url!
+        }
+
+        func poll() async throws -> String? { try await status().token }
+
+        func status() async throws -> DeveloperSignInResult {
+            try await DeveloperAPI.signInRequest("sign-in/poll", server: server, body: JSONEncoder().encode(exchange))
+        }
+
+        func cancel() async {
+            let _: DeveloperSignInResult? = try? await DeveloperAPI.signInRequest("sign-in/cancel", server: server, body: JSONEncoder().encode(exchange))
+        }
+
+        private var exchange: DeveloperSignInExchange {
+            DeveloperSignInExchange(id: challenge.id, secret: challenge.secret)
+        }
+    }
+
+    static func beginBrowserSignIn(address: String, setup: DeveloperProjectSetup? = nil) async throws -> BrowserSignIn {
+        let server = try serverURL(address)
+        let route = setup == nil ? "sign-in/start" : "setup/start"
+        let body = try setup.map { try JSONEncoder().encode($0) }
+        let challenge: DeveloperSignInChallenge = try await signInRequest(route, server: server, body: body)
+        return BrowserSignIn(server: server, challenge: challenge)
+    }
+
+    private static func signInRequest<T: Decodable>(_ route: String, server: URL, body: Data? = nil) async throws -> T {
+        var request = URLRequest(url: server.appendingPathComponent("api/v1/developer/\(route)"), timeoutInterval: 15)
+        request.httpMethod = "POST"
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, response) = try await session.data(for: request)
+        if (response as? HTTPURLResponse)?.statusCode == 404 && route.hasSuffix("/start") {
+            throw DeveloperJobError("Update ShipHook on the build Mac for guided setup and browser sign-in.")
+        }
+        try validate(response, data: data)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    func project() async throws -> DeveloperProject { try await json("project") }
+    func jobs() async throws -> [DeveloperJob] { try await json("jobs") }
+
+    func submit(_ input: DeveloperJobRequest) async throws -> DeveloperJob {
+        try await json(post("jobs", body: try JSONEncoder().encode(input), contentType: "application/json"))
+    }
+
+    func runWorkingCopy(_ snapshot: DeveloperWorkingCopyBuild) async throws -> DeveloperJob {
+        try await json(post("run", body: try JSONEncoder().encode(snapshot), contentType: "application/json"))
+    }
+
+    func stopWorkingCopy(_ id: UUID) async throws -> DeveloperJob {
+        try await json(post("run/stop", id: id))
+    }
+
+    func log(for job: DeveloperJob) async throws -> String {
+        let (data, response) = try await Self.session.data(for: makeRequest("log", id: job.id))
+        try Self.validate(response, data: data)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    func importArchive(_ archive: URL, onProgress: @escaping @MainActor (Double) -> Void) async throws -> DeveloperJob {
+        guard archive.isFileURL, archive.pathExtension == "xcarchive",
+              FileManager.default.fileExists(atPath: archive.appendingPathComponent("Info.plist").path) else {
+            throw DeveloperJobError("Choose a valid .xcarchive from Xcode.")
+        }
+        let packed = FileManager.default.temporaryDirectory.appendingPathComponent("shiphook-\(UUID().uuidString).tar")
+        defer { try? FileManager.default.removeItem(at: packed) }
+        try await Task.detached(priority: .userInitiated) {
+            _ = try ProcessCommandRunner().run("/usr/bin/tar", arguments: [
+                "--format", "pax", "--no-mac-metadata", "-cf", packed.path, "-C", archive.path, "."
+            ], currentDirectory: archive.path)
+        }.value
+        let size = try packed.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0, size <= DeveloperArchiveUpload.maximumSize else {
+            throw DeveloperJobError("The archive is larger than 512 MiB.")
+        }
+        let input = DeveloperArchiveUpload(name: archive.lastPathComponent, size: size)
+        let id: UUID = try await json(post("archive", body: try JSONEncoder().encode(input), contentType: "application/json"))
+        do {
+            let handle = try FileHandle(forReadingFrom: packed)
+            defer { try? handle.close() }
+            var offset = 0
+            while offset < size {
+                try Task.checkCancellation()
+                guard let data = try handle.read(upToCount: DeveloperArchiveUpload.chunkSize), !data.isEmpty else {
+                    throw DeveloperJobError("The archive could not be read.")
+                }
+                let accepted: Int = try await json(post("archive/chunk", id: id, offset: offset, body: data))
+                guard accepted == offset + data.count else { throw DeveloperJobError("The upload did not advance as expected.") }
+                offset = accepted
+                await onProgress(Double(offset) / Double(size))
+            }
+            return try await json(post("archive/finish", id: id))
+        } catch {
+            let _: Bool? = try? await json(post("archive/cancel", id: id))
+            throw error
+        }
+    }
+
+    func download(_ job: DeveloperJob, to destination: URL) async throws {
+        let (temporaryFile, response) = try await Self.session.download(for: makeRequest("download", id: job.id))
+        try Self.validate(response)
+        guard (response as? HTTPURLResponse)?.mimeType == "application/zip" else {
+            throw DeveloperJobError("The server did not return a build archive.")
+        }
+
+        let fileManager = FileManager.default
+        let staged = destination.deletingLastPathComponent().appendingPathComponent(".shiphook-\(UUID().uuidString).zip")
+        defer { try? fileManager.removeItem(at: staged) }
+        try fileManager.copyItem(at: temporaryFile, to: staged)
+        if fileManager.fileExists(atPath: destination.path) {
+            _ = try fileManager.replaceItemAt(destination, withItemAt: staged)
+        } else {
+            try fileManager.moveItem(at: staged, to: destination)
+        }
+    }
+
+    private func makeRequest(_ route: String, id: UUID? = nil, offset: Int? = nil) -> URLRequest {
+        var components = URLComponents(url: server.appendingPathComponent("api/v1/developer/\(route)"), resolvingAgainstBaseURL: false)!
+        if let id {
+            var items = [URLQueryItem(name: "id", value: id.uuidString)]
+            if let offset { items.append(URLQueryItem(name: "offset", value: String(offset))) }
+            components.queryItems = items
+        }
+        var request = URLRequest(url: components.url!, timeoutInterval: 30)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    private func post(_ route: String, id: UUID? = nil, offset: Int? = nil, body: Data? = nil, contentType: String = "application/octet-stream") -> URLRequest {
+        var request = makeRequest(route, id: id, offset: offset)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        return request
+    }
+
+    private func json<T: Decodable>(_ route: String) async throws -> T { try await json(makeRequest(route)) }
+
+    private func json<T: Decodable>(_ request: URLRequest) async throws -> T {
+        let (data, response) = try await Self.session.data(for: request)
+        try Self.validate(response, data: data)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            throw DeveloperJobError("The server returned an unexpected response. Check the server URL and ShipHook version.")
+        }
+    }
+
+    private static func validate(_ response: URLResponse, data: Data? = nil) throws {
+        guard let response = response as? HTTPURLResponse else {
+            throw DeveloperJobError("The server returned an invalid response.")
+        }
+        guard !(200..<300).contains(response.statusCode) else { return }
+        struct Failure: Decodable { var error: String }
+        if let data, let error = try? JSONDecoder().decode(Failure.self, from: data) {
+            throw DeveloperJobError(error.error)
+        }
+        if response.statusCode == 401 {
+            throw DeveloperJobError("Your ShipHook connection has expired or lacks permission for this action.")
+        }
+        throw DeveloperJobError("ShipHook returned HTTP \(response.statusCode).")
+    }
+}
+
+enum DeveloperCredentials {
+    private static let service = "com.example.ShipHookDeveloper.server"
+
+    private static func query(server: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: server]
+    }
+
+    static func load(server: String) -> String? {
+        var query = query(server: server)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func save(_ token: String, server: String) throws {
+        let query = query(server: server)
+        let value = [kSecValueData as String: Data(token.utf8)]
+        var status = SecItemUpdate(query as CFDictionary, value as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(query.merging(value) { _, new in new } as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw DeveloperJobError("Could not save the developer token in Keychain (\(status)).") }
+    }
+
+    static func forget(server: String) {
+        SecItemDelete(query(server: server) as CFDictionary)
+    }
+}

@@ -14,7 +14,6 @@ struct ReleasePlan {
     var version: AppVersion
     var appcastURL: String?
     var latestAppcastItem: AppcastVersion?
-    var appliedBuildMutation: Bool
     var originalVersion: AppVersion
     var shouldSkipPublish: Bool
     var skipReason: String?
@@ -22,6 +21,7 @@ struct ReleasePlan {
 
 struct ReleaseInspection {
     var projectVersion: AppVersion
+    var projectBundleIdentifier: String?
     var latestAppcastItem: AppcastVersion?
     var appcastURL: String?
     var suggestedNextBuild: String
@@ -48,14 +48,13 @@ enum ReleasePlannerError: LocalizedError {
 }
 
 struct ReleasePlanner {
-    private let processRunner = ProcessCommandRunner()
 
     func prepareRelease(for repository: RepositoryConfiguration, channel: ReleaseChannel = .stable) throws -> ReleasePlan? {
         guard repository.buildMode == .xcodeArchive, let xcode = repository.xcode else {
             return nil
         }
 
-        let current = try inspectProjectVersion(xcode: xcode)
+        let current = try inspectProject(xcode: xcode, environment: repository.environment).version
         let latest = try fetchLatestAppcastVersion(for: repository, channel: channel)
         let desiredBuild = try computeNextBuild(
             currentBuild: current.buildVersion,
@@ -71,24 +70,16 @@ struct ReleasePlanner {
                 version: candidate,
                 appcastURL: resolvedAppcastURL(for: repository, channel: channel),
                 latestAppcastItem: latest,
-                appliedBuildMutation: false,
                 originalVersion: current,
                 shouldSkipPublish: true,
                 skipReason: "Skipping publish because \(candidate.marketingVersion) (\(candidate.buildVersion)) is not newer than the current appcast item."
             )
         }
 
-        var mutated = false
-        if desiredBuild != current.buildVersion {
-            try updateProjectVersion(xcode: xcode, marketingVersion: current.marketingVersion, buildVersion: desiredBuild)
-            mutated = true
-        }
-
         return ReleasePlan(
             version: AppVersion(marketingVersion: current.marketingVersion, buildVersion: desiredBuild),
             appcastURL: resolvedAppcastURL(for: repository, channel: channel),
             latestAppcastItem: latest,
-            appliedBuildMutation: mutated,
             originalVersion: current,
             shouldSkipPublish: false,
             skipReason: nil
@@ -100,18 +91,24 @@ struct ReleasePlanner {
             return nil
         }
 
-        let current = try inspectProjectVersion(xcode: xcode)
+        let project = try inspectProject(xcode: xcode, environment: repository.environment)
+        let current = project.version
         let latest = try fetchLatestAppcastVersion(for: repository, channel: channel)
         let suggestedBuild = try computeNextBuild(currentBuild: current.buildVersion, latestAppcast: latest, autoIncrement: true)
         return ReleaseInspection(
             projectVersion: current,
+            projectBundleIdentifier: project.bundleIdentifier,
             latestAppcastItem: latest,
             appcastURL: resolvedAppcastURL(for: repository, channel: channel),
             suggestedNextBuild: suggestedBuild
         )
     }
 
-    func inspectProjectVersion(xcode: XcodeBuildConfiguration) throws -> AppVersion {
+    func inspectProject(
+        xcode: XcodeBuildConfiguration,
+        environment: [String: String],
+        macOSOnly: Bool = false
+    ) throws -> (version: AppVersion, bundleIdentifier: String?, appName: String?, teamID: String?) {
         let workingDirectory = ((xcode.sanitizedWorkspacePath ?? xcode.projectPath ?? "") as NSString).expandingTildeInPath
         let root = URL(fileURLWithPath: workingDirectory).deletingLastPathComponent().path
         var arguments: [String] = []
@@ -123,11 +120,23 @@ struct ReleasePlanner {
             throw ReleasePlannerError.xcodeProjectRequired
         }
 
-        arguments += ["-scheme", xcode.scheme, "-configuration", xcode.configuration, "-showBuildSettings", "-json"]
-        let output = try processRunner.run("xcodebuild", arguments: arguments, currentDirectory: root).output
+        arguments += ["-scheme", xcode.scheme, "-configuration", xcode.configuration]
+        if macOSOnly { arguments += ["-destination", "generic/platform=macOS"] }
+        arguments += ["-showBuildSettings", "-json"]
+        let output = try XcodeTools().run(.xcodebuild, arguments: arguments, currentDirectory: root, environment: environment).output
         let data = try JSONExtraction.extract(from: output)
         let response = try JSONDecoder().decode([BuildSettingsResponse].self, from: data)
-        guard let settings = response.first?.buildSettings else {
+        let appTargets = macOSOnly ? response.filter {
+            $0.buildSettings["WRAPPER_EXTENSION"] == "app" && $0.buildSettings["PLATFORM_NAME"] == "macosx"
+        } : response
+        let settingsForApp = appTargets.first {
+            $0.buildSettings["PRODUCT_NAME"] == xcode.appName
+                || $0.buildSettings["FULL_PRODUCT_NAME"] == "\(xcode.appName).app"
+        } ?? appTargets.first { $0.buildSettings["WRAPPER_EXTENSION"] == "app" }
+        if macOSOnly && settingsForApp == nil {
+            throw DeveloperJobError("The selected Xcode scheme must build a macOS application.")
+        }
+        guard let settings = (settingsForApp ?? response.first)?.buildSettings else {
             throw ReleasePlannerError.missingVersionSettings
         }
 
@@ -138,7 +147,13 @@ struct ReleasePlanner {
             throw ReleasePlannerError.missingVersionSettings
         }
 
-        return AppVersion(marketingVersion: marketingVersion, buildVersion: buildVersion)
+        let bundleID = settings["PRODUCT_BUNDLE_IDENTIFIER"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (
+            AppVersion(marketingVersion: marketingVersion, buildVersion: buildVersion),
+            bundleID?.isEmpty == false ? bundleID : nil,
+            settings["PRODUCT_NAME"],
+            settings["DEVELOPMENT_TEAM"]
+        )
     }
 
     private func fetchLatestAppcastVersion(for repository: RepositoryConfiguration, channel: ReleaseChannel) throws -> AppcastVersion? {
@@ -238,57 +253,8 @@ struct ReleasePlanner {
         )
     }
 
-    private func updateProjectVersion(xcode: XcodeBuildConfiguration, marketingVersion: String, buildVersion: String) throws {
-        guard let projectPath = xcode.projectPath, !projectPath.isEmpty else {
-            throw ReleasePlannerError.xcodeProjectRequired
-        }
-
-        let pbxprojPath = "\((projectPath as NSString).expandingTildeInPath)/project.pbxproj"
-        let original = try String(contentsOfFile: pbxprojPath, encoding: .utf8)
-        let updatedMarketingVersion = try replacingProjectSetting(
-            "MARKETING_VERSION",
-            with: marketingVersion,
-            in: original
-        )
-        let updated = try replacingProjectSetting(
-            "CURRENT_PROJECT_VERSION",
-            with: buildVersion,
-            in: updatedMarketingVersion
-        )
-        try updated.write(toFile: pbxprojPath, atomically: true, encoding: .utf8)
-    }
-
-    private func replacingProjectSetting(_ key: String, with value: String, in text: String) throws -> String {
-        let pattern = "\(NSRegularExpression.escapedPattern(for: key)) = [^;]+;"
-        let regex = try NSRegularExpression(pattern: pattern)
-        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
-        guard !matches.isEmpty else {
-            return text
-        }
-
-        var result = text
-        for match in matches.reversed() {
-            guard let range = Range(match.range, in: result) else {
-                continue
-            }
-            result.replaceSubrange(range, with: "\(key) = \(value);")
-        }
-        return result
-    }
-
-    func restoreProjectVersionIfNeeded(_ plan: ReleasePlan?, xcode: XcodeBuildConfiguration?) throws {
-        guard let plan, plan.appliedBuildMutation, let xcode else {
-            return
-        }
-
-        try updateProjectVersion(
-            xcode: xcode,
-            marketingVersion: plan.originalVersion.marketingVersion,
-            buildVersion: plan.originalVersion.buildVersion
-        )
-    }
-
     private func resolvedAppcastURL(for repository: RepositoryConfiguration, channel: ReleaseChannel) -> String? {
+        guard repository.githubOnlyReleases != true else { return nil }
         if let configured = repository.sparkle?.appcastURL?.trimmingCharacters(in: .whitespacesAndNewlines),
            !configured.isEmpty,
            let explicitURL = URL(string: configured),
@@ -300,14 +266,7 @@ struct ReleasePlanner {
             return configured
         }
 
-        guard !repository.owner.isEmpty, !repository.repo.isEmpty else {
-            return nil
-        }
-
-        if channel == .beta {
-            return "https://\(repository.owner).github.io/\(repository.repo)/beta/appcast.xml"
-        }
-        return "https://\(repository.owner).github.io/\(repository.repo)/appcast.xml"
+        return repository.defaultFeedURL(for: channel)
     }
 
     private func betaAppcastURL(from urlString: String) -> String {

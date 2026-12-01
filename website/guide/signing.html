@@ -1,0 +1,25 @@
+<p class="lede">Keep the Apple signing identity, notarisation profile and Sparkle signing keys on the build Mac.</p>
+<h2 id="developer-id">Install a Developer ID Application identity</h2>
+<ol>
+  <li>On the build Mac, open Keychain Access and choose <strong>Certificate Assistant → Request a Certificate From a Certificate Authority</strong>. Save the certificate signing request to disk.</li>
+  <li>In Apple’s Certificates, Identifiers &amp; Profiles, create a <strong>Developer ID Application</strong> certificate and upload the request. Download and import the issued certificate into the build user’s keychain.</li>
+  <li>Under <strong>My Certificates</strong>, expand the certificate and verify that its private key is present. From the build account, check that command-line tools see the same identity.</li>
+</ol>
+<pre><code>security find-identity -v -p codesigning</code></pre>
+<p>Use the identity and team shown by the command in ShipHook’s repository signing settings. For a target configured to sign manually, set the exact Developer ID Application identity and team. Enable hardened runtime for the release target and check that embedded components use compatible signing settings.</p>
+<p><a href="https://developer.apple.com/help/account/certificates/create-developer-id-certificates">Apple’s Developer ID certificate guide</a></p>
+<h2 id="notary-profile">Store notarisation credentials</h2>
+<p>Use ShipHook’s notarisation profile setup or store credentials interactively with Xcode’s <code>notarytool</code>. Use the Apple account, app-specific password and team ID for the release account, then select the profile name in ShipHook.</p>
+<pre><code>xcrun notarytool store-credentials "shiphook-notary"
+xcrun notarytool history --keychain-profile "shiphook-notary"</code></pre>
+<p>The history command confirms that the build account can use the profile. For a rejected submission, find its ID in the build log and ask Apple’s notary service for the detailed log.</p>
+<pre><code>xcrun notarytool log SUBMISSION_ID --keychain-profile "shiphook-notary"</code></pre>
+<p><a href="https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/">Apple’s notarisation workflow</a></p>
+<h2 id="verify">Verify the exported app</h2>
+<p>Run a private test, extract the resulting ZIP and check the app signature and stapled ticket before testing a release.</p>
+<pre><code>codesign --verify --deep --strict --verbose=2 YourApp.app
+xcrun stapler validate YourApp.app
+spctl --assess --type execute --verbose=4 YourApp.app</code></pre>
+<h2 id="sparkle-key">Keep the Sparkle key available</h2>
+<p>Sparkle signs the update archive with its own EdDSA private key. The app’s <code>SUPublicEDKey</code> must match that key. Generate it once with Sparkle’s <code>generate_keys</code>, keep a recoverable backup, and make it available to the publishing user. Plan a key migration carefully because existing installations use the public key they already trust.</p>
+<p><a href="https://sparkle-project.org/documentation/">Sparkle setup documentation</a></p>

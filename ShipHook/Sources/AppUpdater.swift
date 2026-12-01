@@ -68,7 +68,7 @@ final class AppUpdater: NSObject, ObservableObject {
         hasPublicKey = !publicKey.isEmpty
         isConfigured = configured
 
-#if canImport(Sparkle)
+#if canImport(Sparkle) && !(DEBUG && SHIPHOOK_MEDIA)
         if configured {
             updaterController = SPUStandardUpdaterController(
                 startingUpdater: true,

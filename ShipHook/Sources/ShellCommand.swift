@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct CommandResult {
@@ -72,57 +73,61 @@ struct ShellCommandRunner {
         environment: [String: String],
         onOutput: ((String) -> Void)?
     ) throws -> CommandResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-lc", command]
-        process.currentDirectoryURL = URL(fileURLWithPath: currentDirectory)
+        try ProcessCommandRunner().run(
+            "/bin/zsh",
+            arguments: ["-lc", command],
+            currentDirectory: currentDirectory,
+            environment: environment,
+            onOutput: onOutput
+        )
+    }
+}
 
-        var mergedEnvironment = ProcessInfo.processInfo.environment
-        environment.forEach { mergedEnvironment[$0.key] = $0.value }
-        process.environment = mergedEnvironment
+final class CommandCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var active: Process?
 
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
+    var isCancelled: Bool { lock.withLock { cancelled } }
 
-        var outputData = Data()
-        let handle = pipe.fileHandleForReading
-        handle.readabilityHandler = { fileHandle in
-            let data = fileHandle.availableData
-            guard !data.isEmpty else {
-                return
-            }
+    func check() throws {
+        if isCancelled { throw CancellationError() }
+    }
 
-            outputData.append(data)
-            if let chunk = String(data: data, encoding: .utf8) {
-                onOutput?(chunk)
-            }
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            if let active { terminate(active) }
         }
+    }
 
-        try process.run()
-        process.waitUntilExit()
-        handle.readabilityHandler = nil
-
-        let remainingData = handle.readDataToEndOfFile()
-        if !remainingData.isEmpty {
-            outputData.append(remainingData)
-            if let chunk = String(data: remainingData, encoding: .utf8) {
-                onOutput?(chunk)
-            }
+    func watch(_ process: Process) {
+        lock.withLock {
+            active = process
+            if cancelled { terminate(process) }
         }
+    }
 
-        let output = String(data: outputData, encoding: .utf8) ?? ""
-        let result = CommandResult(exitCode: process.terminationStatus, output: output)
-
-        if result.exitCode != 0 {
-            throw CommandError.nonZeroExit(result)
+    func finished(_ process: Process) {
+        lock.withLock {
+            if active === process { active = nil }
         }
+    }
 
-        return result
+    private func terminate(_ process: Process) {
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        if pid > 1, getpgid(pid) == pid {
+            kill(-pid, SIGTERM)
+        } else {
+            process.terminate()
+        }
     }
 }
 
 struct ProcessCommandRunner {
+    var cancellation: CommandCancellation? = nil
+
     func run(
         _ executable: String,
         arguments: [String],
@@ -145,6 +150,7 @@ struct ProcessCommandRunner {
         environment: [String: String] = [:],
         onOutput: ((String) -> Void)?
     ) throws -> CommandResult {
+        try cancellation?.check()
         let process = Process()
         if executable.contains("/") {
             process.executableURL = URL(fileURLWithPath: executable)
@@ -163,41 +169,21 @@ struct ProcessCommandRunner {
         process.standardOutput = pipe
         process.standardError = pipe
 
-        let outputLock = NSLock()
         var outputData = Data()
         let handle = pipe.fileHandleForReading
-        handle.readabilityHandler = { fileHandle in
-            let data = fileHandle.availableData
-            guard !data.isEmpty else {
-                return
-            }
-
-            outputLock.lock()
-            outputData.append(data)
-            outputLock.unlock()
-            if let chunk = String(data: data, encoding: .utf8) {
-                onOutput?(chunk)
-            }
-        }
-
+        defer { try? handle.close() }
         try process.run()
-        process.waitUntilExit()
-        handle.readabilityHandler = nil
-
-        let remainingData = handle.readDataToEndOfFile()
-        if !remainingData.isEmpty {
-            outputLock.lock()
-            outputData.append(remainingData)
-            outputLock.unlock()
-            if let chunk = String(data: remainingData, encoding: .utf8) {
-                onOutput?(chunk)
-            }
+        cancellation?.watch(process)
+        defer { cancellation?.finished(process) }
+        while true {
+            let data = handle.availableData
+            guard !data.isEmpty else { break }
+            outputData.append(data)
+            onOutput?(String(decoding: data, as: UTF8.self))
         }
-
-        outputLock.lock()
-        let finalOutputData = outputData
-        outputLock.unlock()
-        let output = String(data: finalOutputData, encoding: .utf8) ?? ""
+        process.waitUntilExit()
+        try cancellation?.check()
+        let output = String(decoding: outputData, as: UTF8.self)
         let result = CommandResult(exitCode: process.terminationStatus, output: output)
 
         if result.exitCode != 0 {

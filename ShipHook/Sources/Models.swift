@@ -71,6 +71,7 @@ struct AppConfiguration: Codable, Hashable {
     var autoPauseFailureCount: Int
     var webDashboardEnabled: Bool
     var webDashboardPort: Int
+    var webDashboardLocalAddress: String?
     var repositories: [RepositoryConfiguration]
 
     static let `default` = AppConfiguration(
@@ -96,6 +97,7 @@ struct AppConfiguration: Codable, Hashable {
         case autoPauseFailureCount
         case webDashboardEnabled
         case webDashboardPort
+        case webDashboardLocalAddress
         case repositories
     }
 
@@ -107,6 +109,7 @@ struct AppConfiguration: Codable, Hashable {
         autoPauseFailureCount: Int,
         webDashboardEnabled: Bool,
         webDashboardPort: Int,
+        webDashboardLocalAddress: String? = nil,
         repositories: [RepositoryConfiguration]
     ) {
         self.pollIntervalSeconds = pollIntervalSeconds
@@ -116,6 +119,7 @@ struct AppConfiguration: Codable, Hashable {
         self.autoPauseFailureCount = max(1, autoPauseFailureCount)
         self.webDashboardEnabled = webDashboardEnabled
         self.webDashboardPort = webDashboardPort
+        self.webDashboardLocalAddress = webDashboardLocalAddress
         self.repositories = repositories
     }
 
@@ -128,6 +132,7 @@ struct AppConfiguration: Codable, Hashable {
         autoPauseFailureCount = max(1, try container.decodeIfPresent(Int.self, forKey: .autoPauseFailureCount) ?? 3)
         webDashboardEnabled = try container.decodeIfPresent(Bool.self, forKey: .webDashboardEnabled) ?? false
         webDashboardPort = try container.decodeIfPresent(Int.self, forKey: .webDashboardPort) ?? 8787
+        webDashboardLocalAddress = try container.decodeIfPresent(String.self, forKey: .webDashboardLocalAddress)
         repositories = try container.decodeIfPresent([RepositoryConfiguration].self, forKey: .repositories) ?? []
     }
 
@@ -140,6 +145,7 @@ struct AppConfiguration: Codable, Hashable {
         try container.encode(max(1, autoPauseFailureCount), forKey: .autoPauseFailureCount)
         try container.encode(webDashboardEnabled, forKey: .webDashboardEnabled)
         try container.encode(webDashboardPort, forKey: .webDashboardPort)
+        try container.encodeIfPresent(webDashboardLocalAddress, forKey: .webDashboardLocalAddress)
         try container.encode(repositories, forKey: .repositories)
     }
 }
@@ -157,6 +163,11 @@ struct RepositoryConfiguration: Codable, Identifiable, Hashable {
     var owner: String
     var repo: String
     var branch: String
+    var releaseNamespace: String?
+    var feedBranch: String?
+    var developerTestBranches: [String] = []
+    var developerArchiveBundleID: String?
+    var githubOnlyReleases: Bool? = nil
     var localCheckoutPath: String
     var workingDirectory: String?
     var buildOnFirstSeen: Bool
@@ -192,6 +203,11 @@ struct RepositoryConfiguration: Codable, Identifiable, Hashable {
         case owner
         case repo
         case branch
+        case releaseNamespace
+        case feedBranch
+        case developerTestBranches
+        case developerArchiveBundleID
+        case githubOnlyReleases
         case localCheckoutPath
         case workingDirectory
         case buildOnFirstSeen
@@ -266,6 +282,11 @@ struct RepositoryConfiguration: Codable, Identifiable, Hashable {
         owner = try container.decodeIfPresent(String.self, forKey: .owner) ?? ""
         repo = try container.decodeIfPresent(String.self, forKey: .repo) ?? ""
         branch = try container.decodeIfPresent(String.self, forKey: .branch) ?? "main"
+        releaseNamespace = try container.decodeIfPresent(String.self, forKey: .releaseNamespace)
+        feedBranch = try container.decodeIfPresent(String.self, forKey: .feedBranch)
+        developerTestBranches = try container.decodeIfPresent([String].self, forKey: .developerTestBranches) ?? []
+        developerArchiveBundleID = try container.decodeIfPresent(String.self, forKey: .developerArchiveBundleID)
+        githubOnlyReleases = try container.decodeIfPresent(Bool.self, forKey: .githubOnlyReleases)
         localCheckoutPath = try container.decodeIfPresent(String.self, forKey: .localCheckoutPath) ?? ""
         workingDirectory = try container.decodeIfPresent(String.self, forKey: .workingDirectory)
         buildOnFirstSeen = try container.decodeIfPresent(Bool.self, forKey: .buildOnFirstSeen) ?? false
@@ -435,6 +456,7 @@ struct XcodeBuildConfiguration: Codable, Hashable {
     var workspacePath: String?
     var scheme: String
     var appName: String
+    var bundleIdentifierOverride: String?
     var configuration: String
     var archivePath: String
     var artifactPath: String
@@ -444,6 +466,7 @@ struct XcodeBuildConfiguration: Codable, Hashable {
         case workspacePath
         case scheme
         case appName
+        case bundleIdentifierOverride
         case configuration
         case archivePath
         case artifactPath
@@ -467,12 +490,14 @@ struct XcodeBuildConfiguration: Codable, Hashable {
         appName: String,
         configuration: String,
         archivePath: String,
-        artifactPath: String
+        artifactPath: String,
+        bundleIdentifierOverride: String? = nil
     ) {
         self.projectPath = projectPath
         self.workspacePath = workspacePath
         self.scheme = scheme
         self.appName = appName
+        self.bundleIdentifierOverride = bundleIdentifierOverride
         self.configuration = configuration
         self.archivePath = archivePath
         self.artifactPath = artifactPath
@@ -484,6 +509,7 @@ struct XcodeBuildConfiguration: Codable, Hashable {
         workspacePath = try container.decodeIfPresent(String.self, forKey: .workspacePath)
         scheme = try container.decodeIfPresent(String.self, forKey: .scheme) ?? ""
         appName = try container.decodeIfPresent(String.self, forKey: .appName) ?? scheme
+        bundleIdentifierOverride = try container.decodeIfPresent(String.self, forKey: .bundleIdentifierOverride)
         configuration = try container.decodeIfPresent(String.self, forKey: .configuration) ?? "Release"
         archivePath = try container.decodeIfPresent(String.self, forKey: .archivePath) ?? ""
 
@@ -502,6 +528,7 @@ struct XcodeBuildConfiguration: Codable, Hashable {
         try container.encodeIfPresent(workspacePath, forKey: .workspacePath)
         try container.encode(scheme, forKey: .scheme)
         try container.encode(appName, forKey: .appName)
+        try container.encodeIfPresent(bundleIdentifierOverride, forKey: .bundleIdentifierOverride)
         try container.encode(configuration, forKey: .configuration)
         try container.encode(archivePath, forKey: .archivePath)
         try container.encode(artifactPath, forKey: .artifactPath)
@@ -642,4 +669,83 @@ struct BuildRecord: Codable, Hashable, Identifiable {
     var authorProfileURL: URL?
     var summary: String?
     var logPath: String?
+}
+
+extension RepositoryConfiguration {
+    mutating func moveCheckout(to folder: String) {
+        let original = (localCheckoutPath as NSString).expandingTildeInPath
+        guard !original.isEmpty else { localCheckoutPath = folder; return }
+        let oldRoot = URL(fileURLWithPath: original).standardizedFileURL.path
+
+        func rebase(_ path: String?) -> String? {
+            guard let path else { return nil }
+            let expanded = (path as NSString).expandingTildeInPath
+            guard expanded.hasPrefix("/") else { return path }
+            let absolutePath = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            guard absolutePath == oldRoot || absolutePath.hasPrefix(oldRoot + "/") else { return path }
+            return folder + absolutePath.dropFirst(oldRoot.count)
+        }
+
+        workingDirectory = rebase(workingDirectory)
+        releaseNotesPath = rebase(releaseNotesPath)
+        if var settings = xcode {
+            settings.projectPath = rebase(settings.projectPath)
+            settings.workspacePath = rebase(settings.workspacePath)
+            settings.archivePath = rebase(settings.archivePath) ?? settings.archivePath
+            settings.artifactPath = rebase(settings.artifactPath) ?? settings.artifactPath
+            xcode = settings
+        }
+        if var settings = shell {
+            settings.artifactPath = rebase(settings.artifactPath) ?? settings.artifactPath
+            shell = settings
+        }
+        localCheckoutPath = folder
+    }
+
+    var usesManagedCheckout: Bool {
+        let root = ConfigStore().managedCheckoutsDirectory.standardizedFileURL.path
+        let checkout = URL(fileURLWithPath: (localCheckoutPath as NSString).expandingTildeInPath).standardizedFileURL.path
+        return checkout.hasPrefix(root + "/")
+    }
+
+    var publishingBranch: String {
+        let name = feedBranch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? branch : name
+    }
+
+    var releaseTagPrefix: String {
+        releaseNamespace.map { "\($0)-v" } ?? "v"
+    }
+
+    var feedDirectory: String {
+        releaseNamespace.map { "docs/apps/\($0)" } ?? "docs"
+    }
+
+    var artifactDirectory: String {
+        releaseNamespace.map { "release-artifacts/\($0)" } ?? "release-artifacts"
+    }
+
+    func channelDirectory(_ channel: ReleaseChannel) -> String {
+        channel == .beta ? "\(feedDirectory)/beta" : feedDirectory
+    }
+
+    func defaultFeedURL(for channel: ReleaseChannel = .stable) -> String? {
+        guard !owner.isEmpty, !repo.isEmpty else { return nil }
+        let path = channelDirectory(channel).dropFirst("docs".count)
+        return "https://\(owner).github.io/\(repo)\(path)/appcast.xml"
+    }
+
+    func releaseTag(version: String, channel: ReleaseChannel) -> String {
+        "\(releaseTagPrefix)\(version)\(channel == .beta ? "-beta" : "")"
+    }
+
+    static func isValidReleaseNamespace(_ name: String) -> Bool {
+        (1...64).contains(name.utf8.count) && name.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+            && !name.hasPrefix("-") && !name.hasSuffix("-")
+    }
+
+    static func suggestedReleaseNamespace(for name: String) -> String {
+        let words = name.lowercased().split { !$0.isASCII || (!$0.isLetter && !$0.isNumber) }
+        return String(words.joined(separator: "-").prefix(48)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+    }
 }

@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://shiphook.maxhewett.com/sitemap.xml

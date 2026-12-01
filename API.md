@@ -127,3 +127,25 @@ Revokes one of the current administrator’s API tokens.
 ## Audit Log
 
 API token creation, token revocation, build/check/pull/reclone actions, hard restart requests, and other web UI actions are recorded in the web UI audit log.
+
+## Developer jobs
+
+The developer API uses project-bound bearer tokens. ShipHook Developer obtains and stores a token automatically after browser sign-in. To make a manual token, use **Account & Security → ShipHook Developer** or call `POST /api/auth/tokens` as an administrator with a `repositoryID` and `scopes: ["developer-test"]`. Add `developer-publish` for beta and stable publication and `developer-archive` for archive uploads. Use HTTPS for public servers. Developer also accepts HTTP on loopback and private networks.
+
+The app probes guided setup at `GET /api/v1/developer/setup` and starts setup at `POST /api/v1/developer/setup/start` with an `owner`, `repository`, `branch`, and `scheme`. A dashboard administrator approves the request in the browser. The existing developer sign-in poll returns a project token when cloning, inspection, and registration finish. The project response advertises `supportsPreviewBuilds` when the server supports the `preview` job action. Preview jobs use the `developer-test` scope and return a private, ad hoc signed ZIP.
+
+`POST /api/v1/developer/run` takes a run UUID, a server-enabled `branch`, a pushed `baseCommit`, and a base64-encoded Git `patch` up to 12 MiB before encoding. `POST /api/v1/developer/run/stop?id=<UUID>` stops a queued or running job. Both require `developer-worktree` with `developer-test`. Working-copy jobs, logs, and downloads are visible to the submitting connection. A reverse proxy must accept the encoded request body, up to approximately 17 MiB.
+
+To sign in from the companion, call `POST /api/v1/developer/sign-in/start` to get a request ID, a secret, and a verification code. Open `/developer/connect?id=REQUEST_ID` in the user's browser to sign in and approve a project. Keep the secret in the client. Send the returned `id` and `secret` as JSON to `POST /api/v1/developer/sign-in/poll`. The response includes a `token` once approved. The sign-in request expires after ten minutes and the resulting credential expires after 90 days. Call `POST /api/v1/developer/sign-in/cancel` with the same JSON to cancel a pending request.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| GET | `/api/v1/developer/project` | Project identity, allowed branches, and token capabilities |
+| GET | `/api/v1/developer/jobs` | Recent jobs for this project, including state and download availability |
+| POST | `/api/v1/developer/jobs` | Queue a private test, beta release, or stable release |
+| GET | `/api/v1/developer/log?id=JOB_ID` | UTF-8 tail of the job's console log |
+| GET | `/api/v1/developer/download?id=JOB_ID` | ZIP of the signed and notarized app from a completed private test |
+
+Send `repositoryID`, `branch`, the full Git commit SHA as `commit`, and `action` of `test`, `beta`, or `stable`. Test commits must be reachable from an allowed branch. Releases require the most recent source commit on the configured release branch. ShipHook walks past its generated appcast commits when resolving the source commit. The same request returns its existing job while queued or running. Terminal job states are `completed`, `skipped`, and `failed`.
+
+Archive upload requires an enabled bundle identifier and archive permission. Start with `POST /api/v1/developer/archive` and a JSON object containing the `.xcarchive` filename as `name` and the archive byte `size`. The response is an upload UUID. Send uncompressed tar bytes in chunks of up to 2 MiB to `POST /api/v1/developer/archive/chunk?id=UPLOAD_ID&offset=BYTE_OFFSET`. The response is the next byte offset. At the declared size, call `POST /api/v1/developer/archive/finish?id=UPLOAD_ID` to queue a private export. To discard an unfinished upload, call `POST /api/v1/developer/archive/cancel?id=UPLOAD_ID`. Package the contents of the archive starting with its root directory, as the companion does with `tar --format pax --no-mac-metadata -cf output.tar -C MyApp.xcarchive .`.

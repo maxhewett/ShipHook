@@ -1,0 +1,33 @@
+WEBVTT
+
+NOTE CHAPTER Review your changes
+
+00:00.000 --> 00:05.000
+Review staged files and local diffs alongside commit history in ShipHook Developer.
+
+00:05.000 --> 00:09.000
+Browse commits, branches and file history without leaving the app.
+
+NOTE CHAPTER Run without pushing
+
+00:09.000 --> 00:15.000
+Press Command-R to send the current working copy to the build Mac. No new commit or push is needed.
+
+00:15.000 --> 00:20.000
+ShipHook builds the snapshot in an isolated checkout, signs it with Developer ID and notarises it.
+
+00:20.000 --> 00:25.000
+ShipHook Developer downloads and launches the signed app. Build Activity keeps the log and a private ZIP.
+
+NOTE CHAPTER Hand off from Xcode
+
+00:25.000 --> 00:30.000
+Enable Xcode Handoff once. Product → Archive can then open the archive in ShipHook Developer.
+
+NOTE CHAPTER Track releases
+
+00:30.000 --> 00:35.000
+Follow releases in the browser. Publish from the build Mac to GitHub Releases and Sparkle.
+
+00:35.000 --> 00:39.000
+Set up ShipHook at shiphook.maxhewett.com/wiki.

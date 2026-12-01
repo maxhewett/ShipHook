@@ -1,0 +1,35 @@
+ShipHook project showcase icon sources
+
+SwiftBot — https://github.com/johnwatso/SwiftBot
+Source: assets/readme/app-icon-dark.png
+Copyright and MIT notice: swiftbot-license.txt
+
+SwiftMiner — https://github.com/johnwatso/SwiftMiner
+Source: assets/readme/TM Icon.png
+Copyright and MIT notices: swiftminer-license.txt
+
+Otter — https://github.com/johnwatso/Otter
+Source: website/assets/otter-icon-dark.png
+Copyright and MIT notice: otter-license.txt
+
+swiftTorrent — https://github.com/maxhewett/swiftTorrent
+Source: swiftTorrent/swiftTorrent.icon
+
+AirPrint Relay — https://github.com/maxhewett/AirPrint-Relay
+Source: AppIcon.icon
+
+Ruru — https://github.com/johnwatso/ruru
+Source: Documentation/Images/app-icon.png
+Copyright and MIT notice: ruru-license.txt
+
+Squirrel — https://github.com/johnwatso/Squirrel
+Source: Squirrel.icon
+Copyright and MIT notice: squirrel-license.txt
+
+GitHub mark — https://github.com/primer/octicons
+Source: icons/mark-github-16.svg
+Copyright and MIT notice: ../brand/octicons-license.txt
+
+Repository owner avatars — public GitHub profiles
+johnwatso: https://github.com/johnwatso
+maxhewett: https://github.com/maxhewett

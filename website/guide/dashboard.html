@@ -1,0 +1,33 @@
+<p class="lede">Enable the build Mac’s web dashboard, invite administrators and approve ShipHook Developer connections.</p>
+<h2 id="local-dashboard">Enable the dashboard</h2>
+<ol>
+  <li>On the build Mac, open <strong>ShipHook → Settings → Automation</strong> and enable <strong>Web Dashboard</strong>. The default address is <code>http://127.0.0.1:8787</code>.</li>
+  <li>Open <strong>Web Accounts</strong> in the same settings tab. Create the first administrator invitation. Use the HTTPS dashboard hostname as the base URL if the recipient will open the invite from another device.</li>
+  <li>Open the invitation and set a password. Use the dashboard to inspect repository status, recent builds, logs and releases. Use <strong>Account &amp; Security</strong> for admin invitations, passkeys and tokens.</li>
+</ol>
+<figure class="wiki-screenshot">
+  <a href="/assets/media/dashboard.jpg"><img src="/assets/media/dashboard.jpg" width="1680" height="1120" alt="ShipHook web dashboard showing repository status, release channel and build progress" loading="lazy"></a>
+  <figcaption>Choose a repository to see its status. Open Builds &amp; Releases for build history and published versions. <a href="/assets/media/dashboard-light.jpg">View in light mode</a>.</figcaption>
+</figure>
+<h2 id="remote-access">Connect from another Mac</h2>
+<p>The dashboard defaults to IPv4 loopback. For remote access, place your reverse proxy or Cloudflare Tunnel connector where it can reach the build Mac’s dashboard. Route a dedicated HTTPS dashboard hostname to <code>http://127.0.0.1:8787</code>, or the port you chose in ShipHook. Use that HTTPS URL for invitations and developer connections.</p>
+<p>For direct access on a trusted private network, enter the build Mac’s private IPv4 address under <strong>Settings → Automation → Web Dashboard</strong>. Click <strong>Apply</strong>, save, and use the displayed address from ShipHook Developer.</p>
+<p>The public ShipHook landing page and wiki use their own hostname and origin. Give your build agent a separate dashboard hostname so project access and public documentation can be managed independently.</p>
+<p><a href="https://developers.cloudflare.com/tunnel/reference/origin-parameters/">Cloudflare Tunnel origin settings</a></p>
+<h2 id="developer-approval">Approve a Developer connection</h2>
+<ol>
+  <li>Start <strong>Add Project</strong> or <strong>Sign In with Browser</strong> in ShipHook Developer. Sign in to the build Mac’s dashboard and match the approval code to the one in the Mac app.</li>
+  <li>For an existing project, choose the repository and click <strong>Connect App</strong>. For a new project, confirm the branch and scheme and use <strong>Build and release options</strong> to choose the signing identity and notarisation profile if needed.</li>
+  <li>Review publishing and archive upload access. Select <strong>Allow running uncommitted source on the build Mac</strong> for trusted developers who need <a href="/wiki/developer/#working-copy">Run Working Copy</a>. That permission lets their connection run modified project build scripts on the build Mac.</li>
+</ol>
+<h2 id="tokens">Choose the right token</h2>
+<dl>
+  <dt>Project developer token</dt><dd>Bound to one repository. Create one under <strong>Account &amp; Security → ShipHook Developer</strong> for a manual connection. Review its permissions before sharing it.</dd>
+  <dt>Automation API token</dt><dd>Choose scopes for the routes your automation needs and an expiry if appropriate. Start with <code>status</code> for polling or add <code>build</code> for build triggers. See <a href="/wiki/api/">API and token scopes</a>.</dd>
+  <dt>Administrator session</dt><dd>Use the browser account for dashboard administration. Review audit log entries and revoke unused tokens from Account &amp; Security.</dd>
+</dl>
+<h2 id="diagnostics">Diagnose dashboard connectivity</h2>
+<p>Check the local origin on the build Mac first. A response with the login page confirms that the listener is answering. Then check the public HTTPS endpoint from the developer’s Mac. If the local origin works and the public endpoint fails, inspect the proxy hostname, service URL and tunnel status.</p>
+<pre><code>curl -I http://127.0.0.1:8787/
+curl -I https://build-dashboard.example.com/</code></pre>
+<p>If your proxy or application responds differently to HEAD, make the same check with a normal GET request.</p>

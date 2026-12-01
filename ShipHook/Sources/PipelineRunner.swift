@@ -37,6 +37,17 @@ enum PipelineStage {
     case signing
     case notarizing
     case publishing
+
+    var developerDescription: String {
+        switch self {
+        case let .syncing(detail): detail
+        case .planningRelease: "Planning the release"
+        case .building, .archiving: "Archiving in Xcode"
+        case .signing: "Verifying signing"
+        case .notarizing: "Notarizing with Apple"
+        case .publishing: "Publishing the release"
+        }
+    }
 }
 
 private enum GitHubReleaseLookup {
@@ -47,7 +58,13 @@ private enum GitHubReleaseLookup {
 
 struct PipelineRunner {
     private let commandRunner = ShellCommandRunner()
-    private let processRunner = ProcessCommandRunner()
+    private let processRunner: ProcessCommandRunner
+    private let xcodeTools: XcodeTools
+
+    init(cancellation: CommandCancellation? = nil) {
+        processRunner = ProcessCommandRunner(cancellation: cancellation)
+        xcodeTools = XcodeTools(cancellation: cancellation)
+    }
     private let releasePlanner = ReleasePlanner()
     private let signingInspector = SigningInspector()
 
@@ -55,6 +72,7 @@ struct PipelineRunner {
         repository: RepositoryConfiguration,
         snapshot: GitHubBranchSnapshot,
         githubToken: String? = nil,
+        pinnedChannel: ReleaseChannel? = nil,
         onStageChange: ((PipelineStage) -> Void)? = nil,
         onVersionResolved: ((AppVersion) -> Void)? = nil,
         onOutput: ((String) -> Void)? = nil
@@ -63,6 +81,8 @@ struct PipelineRunner {
         let fileManager = FileManager.default
         let checkoutPath = repository.localCheckoutPath.expandingTildeInPath
         let workingDirectory = (repository.workingDirectory ?? checkoutPath).expandingTildeInPath
+        let bundleIdentifier = repository.buildMode == .xcodeArchive
+            ? try BundleIdentifierOverride.validated(repository.xcode?.bundleIdentifierOverride) : nil
         let bundledPublishScript = Bundle.main.url(forResource: "publish_sparkle_release", withExtension: "sh")?.path ?? ""
         let logsDirectory = "\(checkoutPath)/.shiphook/logs"
         let logPath = "\(logsDirectory)/\(repository.id)-latest.log"
@@ -82,8 +102,20 @@ struct PipelineRunner {
             onOutput?(chunk)
         }
 
+        let gitEnvironment = repository.usesManagedCheckout
+            ? GitHubGitAuthentication.environment(owner: repository.owner, repository: repository.repo, token: githubToken)
+            : [:]
         onStageChange?(.syncing("Fetching latest branch state"))
-        let synchronizedSHA = try syncRepository(repository, checkoutPath: checkoutPath, sha: snapshot.sha, onStageChange: onStageChange, onOutput: appendOutput)
+        let synchronizedSHA = try syncRepository(repository, checkoutPath: checkoutPath, sha: snapshot.sha, environment: gitEnvironment, onStageChange: onStageChange, onOutput: appendOutput)
+        if pinnedChannel != nil {
+            guard synchronizedSHA == snapshot.sha else {
+                throw DeveloperJobError("The release branch moved. Review its current commit and submit a new release.")
+            }
+            let changed = try processRunner.run("/usr/bin/git", arguments: ["status", "--porcelain", "--untracked-files=no"], currentDirectory: checkoutPath).output
+            guard changed.isEmpty else {
+                throw DeveloperJobError("The release checkout has tracked changes. Clean the build Mac checkout before publishing.")
+            }
+        }
         let effectiveSnapshot = try resolvedSynchronizedSnapshot(
             for: repository,
             checkoutPath: checkoutPath,
@@ -98,7 +130,7 @@ struct PipelineRunner {
         )
 
         onStageChange?(.planningRelease)
-        let snapshotChannel = requestedReleaseChannel(
+        let snapshotChannel = pinnedChannel ?? requestedReleaseChannel(
             snapshotMessage: effectiveSnapshot.message,
             releaseNotesMessage: releaseNotesSource.message
         )
@@ -107,19 +139,14 @@ struct PipelineRunner {
             marketingVersion: releasePlan?.version.marketingVersion ?? makeVersion(for: repository, snapshot: effectiveSnapshot),
             buildVersion: releasePlan?.version.buildVersion ?? ""
         )
-        let releaseChannel = resolvedReleaseChannel(requestedChannel: snapshotChannel, version: resolvedVersion)
+        let releaseChannel = pinnedChannel ?? resolvedReleaseChannel(requestedChannel: snapshotChannel, version: resolvedVersion)
         if releaseChannel != snapshotChannel {
-            try? releasePlanner.restoreProjectVersionIfNeeded(releasePlan, xcode: repository.xcode)
             releasePlan = try releasePlanner.prepareRelease(for: repository, channel: releaseChannel)
             resolvedVersion = AppVersion(
                 marketingVersion: releasePlan?.version.marketingVersion ?? makeVersion(for: repository, snapshot: effectiveSnapshot),
                 buildVersion: releasePlan?.version.buildVersion ?? ""
             )
         }
-        defer {
-            try? releasePlanner.restoreProjectVersionIfNeeded(releasePlan, xcode: repository.xcode)
-        }
-
         let version = resolvedVersion.marketingVersion
         let buildVersion = resolvedVersion.buildVersion
         onVersionResolved?(resolvedVersion)
@@ -131,10 +158,12 @@ struct PipelineRunner {
             version: version
         )
 
-        let baseEnvironment = repository.environment.merging([
+        var baseEnvironment = repository.environment.merging([
             "SHIPHOOK_WORKSPACE_ROOT": workspaceRoot,
+            "SHIPHOOK_GITHUB_ONLY_RELEASE": repository.githubOnlyReleases == true ? "1" : "0",
             "SHIPHOOK_REPO_ID": repository.id,
             "SHIPHOOK_REPO_NAME": repository.name,
+            "SHIPHOOK_APP_NAME": inferredAppName(for: repository),
             "SHIPHOOK_GITHUB_OWNER": repository.owner,
             "SHIPHOOK_GITHUB_REPO": repository.repo,
             "SHIPHOOK_BRANCH": repository.branch,
@@ -143,24 +172,29 @@ struct PipelineRunner {
             "SHIPHOOK_VERSION": version,
             "SHIPHOOK_BUILD_VERSION": buildVersion,
             "SHIPHOOK_RELEASE_CHANNEL": releaseChannel.rawValue,
+            "SHIPHOOK_RELEASE_NAMESPACE": repository.releaseNamespace ?? "",
+            "SHIPHOOK_FEED_BRANCH": repository.publishingBranch,
             "SHIPHOOK_LOCAL_CHECKOUT_PATH": checkoutPath,
             "SHIPHOOK_RELEASE_NOTES_PATH": releaseNotesPath,
             "SHIPHOOK_BUNDLED_PUBLISH_SCRIPT": bundledPublishScript,
             "SHIPHOOK_APPCAST_URL": releasePlan?.appcastURL ?? "",
             "SHIPHOOK_SPARKLE_DELTA_UPDATES": repository.sparkle?.deltaUpdatesEnabled == true ? "1" : "0",
         ]) { _, rhs in rhs }
-
-        if let releasePlan, releasePlan.appliedBuildMutation {
-            combinedLog += "Updated CURRENT_PROJECT_VERSION to \(releasePlan.version.buildVersion) before archive.\n"
+        if pinnedChannel != nil || repository.releaseNamespace != nil || repository.feedBranch != nil {
+            baseEnvironment["SHIPHOOK_PINNED_RELEASE"] = "1"
         }
-        if releaseChannel == .beta {
+
+        if let releasePlan, releasePlan.version.buildVersion != releasePlan.originalVersion.buildVersion {
+            combinedLog += "Archiving with CURRENT_PROJECT_VERSION=\(releasePlan.version.buildVersion).\n"
+        }
+        if releaseChannel == .beta && pinnedChannel == nil {
             combinedLog += "Detected beta release channel from commit/release-notes markers.\n"
         }
         if let releasePlan, releasePlan.shouldSkipPublish {
             let skippedSummary = releasePlan.skipReason ?? "Skipped publish because the app version is not newer than the current appcast item."
             combinedLog += "\(skippedSummary)\n"
 
-            if try shouldReconcileMissingRelease(
+            if pinnedChannel == nil, bundleIdentifier == nil, try shouldReconcileMissingRelease(
                 repository: repository,
                 version: version,
                 releaseChannel: releaseChannel,
@@ -174,7 +208,7 @@ struct PipelineRunner {
                    releaseChannel: releaseChannel
                ) {
                 combinedLog += "Detected missing GitHub release for \(version); reconciling with \(URL(fileURLWithPath: reconcileArtifact).lastPathComponent).\n"
-                var publishEnvironment = baseEnvironment
+                var publishEnvironment = baseEnvironment.merging(gitEnvironment) { configured, _ in configured }
                 publishEnvironment["SHIPHOOK_ARTIFACT_PATH"] = reconcileArtifact
                 addGitHubTokenIfNeeded(githubToken, to: &publishEnvironment)
                 onStageChange?(.publishing)
@@ -218,7 +252,7 @@ struct PipelineRunner {
             releaseChannel: releaseChannel,
             workingDirectory: workingDirectory
         ) {
-            let summary = "Skipping build because GitHub release \(releaseTag(for: version, channel: releaseChannel)) already exists."
+            let summary = "Skipping build because GitHub release \(repository.releaseTag(version: version, channel: releaseChannel)) already exists."
             combinedLog += "\(summary)\n"
             return PipelineOutcome(
                 builtSHA: effectiveSnapshot.sha,
@@ -232,30 +266,41 @@ struct PipelineRunner {
             )
         }
 
-        let restoreBetaSourceIconIfNeeded = try prepareBetaSourceIconOverrideIfNeeded(
-            repository: repository,
-            releaseChannel: releaseChannel,
-            checkoutPath: checkoutPath,
-            onOutput: appendOutput
-        )
-        defer {
-            do {
-                try restoreBetaSourceIconIfNeeded?()
-            } catch {
-                appendOutput("Warning: failed to restore source icon override: \(error.localizedDescription)\n")
-            }
-        }
-
         let artifactPath: String
         switch repository.buildMode {
         case .xcodeArchive:
             try signingInspector.validateReleaseSigning(repository.signing)
-            guard let xcode = repository.xcode else {
-                throw NSError(domain: "ShipHook", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing xcode build configuration for \(repository.name)."])
-            }
             onStageChange?(.building)
-            let outcome = try runXcodeBuild(repository: repository, xcode, workingDirectory: workingDirectory, environment: baseEnvironment, onOutput: appendOutput)
-            artifactPath = outcome.artifactPath
+            let buildVersion = releasePlan.flatMap { $0.version.buildVersion == $0.originalVersion.buildVersion ? nil : $0.version.buildVersion }
+
+            func archive(_ buildRepository: RepositoryConfiguration, in directory: String) throws -> String {
+                guard let buildXcode = buildRepository.xcode else {
+                    throw DeveloperJobError("Missing Xcode build configuration for \(repository.name).")
+                }
+                let restoreBetaIcon = try prepareBetaSourceIconOverrideIfNeeded(
+                    repository: buildRepository,
+                    releaseChannel: releaseChannel,
+                    checkoutPath: buildRepository.localCheckoutPath.expandingTildeInPath,
+                    onOutput: appendOutput
+                )
+                defer {
+                    do { try restoreBetaIcon?() }
+                    catch { appendOutput("Warning: failed to restore source icon: \(error.localizedDescription)\n") }
+                }
+                var environment = baseEnvironment
+                environment["SHIPHOOK_LOCAL_CHECKOUT_PATH"] = buildRepository.localCheckoutPath.expandingTildeInPath
+                return try runXcodeBuild(
+                    repository: buildRepository, buildXcode, workingDirectory: directory,
+                    environment: environment, buildVersionOverride: buildVersion, onOutput: appendOutput
+                ).artifactPath
+            }
+
+            if bundleIdentifier != nil {
+                let worktree = FileManager.default.temporaryDirectory.appendingPathComponent("shiphook-archive-\(UUID().uuidString)")
+                artifactPath = try withIsolatedArchiveCheckout(repository, revision: synchronizedSHA, worktree: worktree, onOutput: appendOutput, body: archive)
+            } else {
+                artifactPath = try archive(repository, in: workingDirectory)
+            }
         case .shell:
             guard let shell = repository.shell else {
                 throw NSError(domain: "ShipHook", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing shell build configuration for \(repository.name)."])
@@ -294,7 +339,7 @@ struct PipelineRunner {
             onOutput: appendOutput
         )
 
-        var publishEnvironment = baseEnvironment
+        var publishEnvironment = baseEnvironment.merging(gitEnvironment) { configured, _ in configured }
         publishEnvironment["SHIPHOOK_ARTIFACT_PATH"] = artifactPath
         addGitHubTokenIfNeeded(githubToken, to: &publishEnvironment)
         onStageChange?(.publishing)
@@ -329,6 +374,274 @@ struct PipelineRunner {
         )
     }
 
+    func runPrivateBuild(
+        repository: RepositoryConfiguration,
+        request: DeveloperJobRequest,
+        directory: URL,
+        githubToken: String? = nil,
+        onStageChange: @escaping (DeveloperBuildStage) -> Void,
+        onOutput: @escaping (String) -> Void
+    ) throws -> String {
+        guard var xcode = repository.xcode else {
+            throw DeveloperJobError("Configure a shared Xcode scheme on the build Mac.")
+        }
+        let preview = request.action == .preview
+        if !preview {
+            guard let signing = repository.signing else {
+                throw DeveloperJobError("Configure distribution signing and a notarization profile on the build Mac.")
+            }
+            try signingInspector.validateReleaseSigning(signing)
+        }
+
+        let checkout = URL(fileURLWithPath: repository.localCheckoutPath.expandingTildeInPath).resolvingSymlinksInPath()
+        onStageChange(.fetching)
+        let branchRef = "refs/heads/\(request.branch)"
+        let remoteRef = "refs/remotes/origin/\(request.branch)"
+        let gitEnvironment = repository.usesManagedCheckout
+            ? GitHubGitAuthentication.environment(owner: repository.owner, repository: repository.repo, token: githubToken)
+            : [:]
+        _ = try processRunner.run("/usr/bin/git", arguments: ["fetch", "--no-tags", "origin", "+\(branchRef):\(remoteRef)"], currentDirectory: checkout.path, environment: gitEnvironment, onOutput: onOutput)
+        let remoteTip = try processRunner.run("/usr/bin/git", arguments: ["rev-parse", "--verify", "\(remoteRef)^{commit}"], currentDirectory: checkout.path).output.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            _ = try processRunner.run("/usr/bin/git", arguments: ["merge-base", "--is-ancestor", request.commit, remoteTip], currentDirectory: checkout.path)
+        } catch {
+            throw DeveloperJobError("This commit is not available on the selected trusted branch. Push it and refresh the checkout.")
+        }
+
+        let archive = directory.appendingPathComponent("Build.xcarchive")
+        defer { try? FileManager.default.removeItem(at: archive) }
+        xcode.archivePath = archive.path
+        let artifactName = URL(fileURLWithPath: xcode.artifactPath).lastPathComponent
+        xcode.artifactPath = archive.appendingPathComponent("Products/Applications").appendingPathComponent(artifactName).path
+        var privateRepository = repository
+        privateRepository.xcode = xcode
+        let patch = request.action == .workingCopy ? directory.appendingPathComponent("working.patch") : nil
+        if patch != nil { onStageChange(.applying) }
+        return try withIsolatedArchiveCheckout(
+            privateRepository, revision: request.commit, worktree: directory.appendingPathComponent("checkout"),
+            patch: patch, onOutput: onOutput
+        ) { isolated, workingDirectory in
+            guard let settings = isolated.xcode else {
+                throw DeveloperJobError("The Xcode build configuration is missing.")
+            }
+            var environment = repository.environment
+            environment["SHIPHOOK_WORKSPACE_ROOT"] = isolated.localCheckoutPath
+            environment["SHIPHOOK_LOCAL_CHECKOUT_PATH"] = isolated.localCheckoutPath
+            environment["SHIPHOOK_REPO_ID"] = repository.id
+            environment["SHIPHOOK_BRANCH"] = request.branch
+            environment["SHIPHOOK_SHA"] = request.commit
+            environment["SHIPHOOK_SHORT_SHA"] = String(request.commit.prefix(7))
+            environment["SHIPHOOK_BUILD_PURPOSE"] = patch != nil ? "working-copy" : (preview ? "preview" : "test")
+
+            onStageChange(.archiving)
+            let build = try runXcodeBuild(
+                repository: isolated, settings, workingDirectory: workingDirectory, environment: environment,
+                adHocSigning: preview, onOutput: onOutput
+            )
+            if preview {
+                onStageChange(.verifyingPreview)
+                _ = try processRunner.run("/usr/bin/codesign", arguments: [
+                    "--verify", "--deep", "--strict", build.artifactPath
+                ], currentDirectory: workingDirectory, onOutput: onOutput)
+                return try packagePrivateApp(at: build.artifactPath, directory: directory, onStageChange: onStageChange)
+            }
+            if patch != nil, let expectedID = repository.xcode?.bundleIdentifierOverride ?? repository.developerArchiveBundleID,
+               !expectedID.isEmpty {
+                try BundleIdentifierOverride.verify(expectedID, at: build.artifactPath)
+            }
+            return try finishPrivateApp(at: build.artifactPath, repository: isolated, directory: directory, onStageChange: onStageChange, onOutput: onOutput)
+        }
+    }
+
+    private func withIsolatedArchiveCheckout<Result>(
+        _ repository: RepositoryConfiguration,
+        revision: String,
+        worktree: URL,
+        patch: URL? = nil,
+        onOutput: ((String) -> Void)?,
+        body: (RepositoryConfiguration, String) throws -> Result
+    ) throws -> Result {
+        guard var xcode = repository.xcode else {
+            throw DeveloperJobError("The Xcode build configuration is missing.")
+        }
+        let checkout = URL(fileURLWithPath: repository.localCheckoutPath.expandingTildeInPath, isDirectory: true).resolvingSymlinksInPath()
+        let worktree = worktree.resolvingSymlinksInPath()
+        defer {
+            if (try? ProcessCommandRunner().run("/usr/bin/git", arguments: ["worktree", "remove", "--force", worktree.path], currentDirectory: checkout.path)) == nil {
+                try? FileManager.default.removeItem(at: worktree)
+            }
+        }
+        _ = try processRunner.run("/usr/bin/git", arguments: ["worktree", "add", "--detach", worktree.path, revision], currentDirectory: checkout.path, onOutput: onOutput)
+        if let patch, try patch.resourceValues(forKeys: [.fileSizeKey]).fileSize != 0 {
+            onOutput?("Applying the working-copy snapshot to the isolated checkout.\n")
+            _ = try processRunner.run("/usr/bin/git", arguments: [
+                "apply", "--index", "--binary", "--whitespace=nowarn", "--", patch.path
+            ], currentDirectory: worktree.path, onOutput: onOutput)
+        }
+        if FileManager.default.fileExists(atPath: worktree.appendingPathComponent(".gitmodules").path) {
+            _ = try processRunner.run("/usr/bin/git", arguments: ["submodule", "update", "--init", "--recursive"], currentDirectory: worktree.path, onOutput: onOutput)
+        }
+
+        func resolved(_ path: String?, relativeTo base: URL) -> URL? {
+            guard let path, !path.isEmpty else { return nil }
+            let expanded = path.expandingTildeInPath
+            return URL(fileURLWithPath: expanded, relativeTo: expanded.hasPrefix("/") ? nil : base)
+                .standardizedFileURL.resolvingSymlinksInPath()
+        }
+
+        func rebase(_ original: URL) throws -> String {
+            let root = checkout.path
+            guard original.path == root || original.path.hasPrefix(root + "/") else {
+                throw DeveloperJobError("This build needs its Xcode project, workspace, and working directory inside the Git checkout.")
+            }
+            let relative = String(original.path.dropFirst(root.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let mapped = worktree.appendingPathComponent(relative).resolvingSymlinksInPath()
+            guard mapped.path == worktree.path || mapped.path.hasPrefix(worktree.path + "/") else {
+                throw DeveloperJobError("A build path links outside the isolated checkout.")
+            }
+            return mapped.path
+        }
+
+        let originalWorkingDirectory = resolved(repository.workingDirectory, relativeTo: checkout) ?? checkout
+        let workingDirectory = try rebase(originalWorkingDirectory)
+        xcode.projectPath = try resolved(xcode.projectPath, relativeTo: originalWorkingDirectory).map(rebase)
+        xcode.workspacePath = try resolved(xcode.sanitizedWorkspacePath, relativeTo: originalWorkingDirectory).map(rebase)
+        // Archive outputs belong to the original build configuration so they survive worktree cleanup.
+        xcode.archivePath = resolved(xcode.archivePath, relativeTo: originalWorkingDirectory)?.path ?? xcode.archivePath
+        xcode.artifactPath = resolved(xcode.artifactPath, relativeTo: originalWorkingDirectory)?.path ?? xcode.artifactPath
+
+        var isolated = repository
+        isolated.localCheckoutPath = worktree.path
+        isolated.workingDirectory = workingDirectory
+        isolated.xcode = xcode
+        return try body(isolated, workingDirectory)
+    }
+
+    func exportPrivateArchive(
+        repository: RepositoryConfiguration,
+        directory: URL,
+        onStageChange: @escaping (DeveloperBuildStage) -> Void,
+        onOutput: @escaping (String) -> Void
+    ) throws -> String {
+        guard let expectedID = repository.developerArchiveBundleID, !expectedID.isEmpty,
+              let signing = repository.signing, let team = signing.developmentTeam, !team.isEmpty else {
+            throw DeveloperJobError("Configure an archive bundle identifier and Developer ID team for this project.")
+        }
+        try signingInspector.validateReleaseSigning(signing)
+        let archive = directory.appendingPathComponent("Imported.xcarchive", isDirectory: true)
+        let source = directory.appendingPathComponent("source.tar")
+        let archiveHandle = try FileHandle(forReadingFrom: source)
+        let header = try archiveHandle.read(upToCount: 512) ?? Data()
+        try archiveHandle.close()
+        guard header.count == 512, header[257..<262].elementsEqual("ustar".utf8),
+              header.starts(with: [46, 47, 0]) || header.starts(with: "PaxHeader/currentdir".utf8) else {
+            throw DeveloperJobError("The upload is not an uncompressed ShipHook archive.")
+        }
+        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        onStageChange(.checkingArchive)
+        _ = try processRunner.run("/usr/bin/tar", arguments: [
+            "-xf", source.path, "-C", archive.path, "--keep-old-files", "--no-same-owner", "--no-same-permissions",
+            "--no-mac-metadata", "--no-acls", "--no-xattrs", "--no-fflags"
+        ], currentDirectory: directory.path, onOutput: onOutput)
+        let archiveRoot = archive.resolvingSymlinksInPath().path
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        var traversalError: Error?
+        let entries = FileManager.default.enumerator(at: archive, includingPropertiesForKeys: keys, errorHandler: { _, error in
+            traversalError = error
+            return false
+        })
+        var extractedSize = 0
+        while let entry = entries?.nextObject() as? URL {
+            let info = try entry.resourceValues(forKeys: Set(keys))
+            guard entry.resolvingSymlinksInPath().path.hasPrefix(archiveRoot + "/"),
+                  info.isDirectory == true || info.isRegularFile == true || info.isSymbolicLink == true else {
+                throw DeveloperJobError("The uploaded archive contains an unsupported file or a link outside the archive.")
+            }
+            if info.isRegularFile == true {
+                let size = info.fileSize ?? 0
+                guard size <= DeveloperArchiveUpload.maximumSize - extractedSize else {
+                    throw DeveloperJobError("The extracted archive is too large.")
+                }
+                extractedSize += size
+            }
+        }
+        if let traversalError { throw traversalError }
+
+        let infoURL = archive.appendingPathComponent("Info.plist")
+        let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: infoURL), options: [], format: nil) as? [String: Any]
+        let properties = info?["ApplicationProperties"] as? [String: Any]
+        guard properties?["CFBundleIdentifier"] as? String == expectedID,
+              let relativePath = properties?["ApplicationPath"] as? String, relativePath.hasPrefix("Applications/") else {
+            throw DeveloperJobError("The archive does not contain the bundle identifier configured for this project.")
+        }
+        let products = archive.appendingPathComponent("Products", isDirectory: true).resolvingSymlinksInPath()
+        let app = products.appendingPathComponent(relativePath).resolvingSymlinksInPath()
+        guard products.path.hasPrefix(archiveRoot + "/"), app.path.hasPrefix(products.path + "/"),
+              app.pathExtension == "app", Bundle(url: app)?.bundleIdentifier == expectedID else {
+            throw DeveloperJobError("The archive’s app bundle does not match the configured identifier.")
+        }
+
+        let options = directory.appendingPathComponent("ExportOptions.plist")
+        var exportSettings = ["method": "developer-id", "teamID": team, "destination": "export"]
+        if signing.codeSignStyle == .manual, let identity = signing.codeSignIdentity {
+            exportSettings["signingStyle"] = "manual"
+            exportSettings["signingCertificate"] = identity
+        }
+        try PropertyListSerialization.data(fromPropertyList: exportSettings, format: .xml, options: 0).write(to: options)
+        let export = directory.appendingPathComponent("export", isDirectory: true)
+        onStageChange(.exportingArchive)
+        _ = try xcodeTools.run(.xcodebuild, arguments: [
+            "-exportArchive", "-archivePath", archive.path, "-exportPath", export.path, "-exportOptionsPlist", options.path
+        ], currentDirectory: directory.path, environment: repository.environment, onOutput: onOutput)
+        let applications = try FileManager.default.contentsOfDirectory(at: export, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "app" }
+        guard applications.count == 1, let exported = applications.first,
+              Bundle(url: exported)?.bundleIdentifier == expectedID else {
+            throw DeveloperJobError("Xcode did not export the configured app.")
+        }
+        return try finishPrivateApp(at: exported.path, repository: repository, directory: directory, normalizeSigning: false, onStageChange: onStageChange, onOutput: onOutput)
+    }
+
+    private func finishPrivateApp(
+        at path: String,
+        repository: RepositoryConfiguration,
+        directory: URL,
+        normalizeSigning: Bool = true,
+        onStageChange: @escaping (DeveloperBuildStage) -> Void,
+        onOutput: @escaping (String) -> Void
+    ) throws -> String {
+        onStageChange(.signing)
+        if normalizeSigning {
+            try normalizeCodeSigningIfNeeded(artifactPath: path, repository: repository, checkoutPath: directory.path, onOutput: onOutput)
+        }
+        try signingInspector.verifyBuiltApp(at: path, expectedTeamID: repository.signing?.developmentTeam)
+        let signature = try processRunner.run("/usr/bin/codesign", arguments: ["--display", "--verbose=4", path], currentDirectory: directory.path).output
+        guard signature.split(separator: "\n").contains(where: { $0.hasPrefix("Authority=Developer ID Application:") }) else {
+            throw DeveloperJobError("The app must be signed with a Developer ID Application identity.")
+        }
+        defer { try? FileManager.default.removeItem(at: directory.appendingPathComponent(".shiphook")) }
+        try notarizeAndStapleAppIfNeeded(artifactPath: path, repository: repository, checkoutPath: directory.path, onStageChange: { _ in
+            onStageChange(.notarizing)
+        }, onOutput: onOutput)
+
+        return try packagePrivateApp(at: path, directory: directory, onStageChange: onStageChange)
+    }
+
+    private func packagePrivateApp(at path: String, directory: URL, onStageChange: (DeveloperBuildStage) -> Void) throws -> String {
+        let app = URL(fileURLWithPath: path)
+        guard app.pathExtension == "app", let info = Bundle(url: app)?.infoDictionary else {
+            throw DeveloperJobError("The build did not produce the configured macOS app. Check that the app target is installed by the Archive action.")
+        }
+        onStageChange(.packaging)
+        let pendingZIP = directory.appendingPathComponent("pending.zip")
+        defer { try? FileManager.default.removeItem(at: pendingZIP) }
+        _ = try processRunner.run("/usr/bin/ditto", arguments: ["-c", "-k", "--sequesterRsrc", "--keepParent", path, pendingZIP.path], currentDirectory: directory.path)
+        try FileManager.default.moveItem(at: pendingZIP, to: directory.appendingPathComponent("app.zip"))
+        let version = info["CFBundleShortVersionString"] as? String ?? ""
+        let build = info["CFBundleVersion"] as? String ?? ""
+        return build.isEmpty ? version : "\(version) (\(build))"
+    }
+
     private func addGitHubTokenIfNeeded(_ token: String?, to environment: inout [String: String]) {
         guard let token = token?.trimmingCharacters(in: .whitespacesAndNewlines),
               !token.isEmpty else {
@@ -350,14 +663,8 @@ struct PipelineRunner {
         expectedMarketingVersion: String,
         expectedBuildVersion: String
     ) throws {
-        let docsDirectory = "\(checkoutPath)/docs"
-        let appcastPath: String
-        switch releaseChannel {
-        case .stable:
-            appcastPath = "\(docsDirectory)/appcast.xml"
-        case .beta:
-            appcastPath = "\(docsDirectory)/beta/appcast.xml"
-        }
+        guard repository.githubOnlyReleases != true else { return }
+        let appcastPath = "\(checkoutPath)/\(repository.channelDirectory(releaseChannel))/appcast.xml"
 
         guard FileManager.default.fileExists(atPath: appcastPath) else {
             throw NSError(
@@ -400,6 +707,7 @@ struct PipelineRunner {
         _ repository: RepositoryConfiguration,
         checkoutPath: String,
         sha: String,
+        environment: [String: String],
         onStageChange: ((PipelineStage) -> Void)?,
         onOutput: ((String) -> Void)?
     ) throws -> String {
@@ -414,7 +722,7 @@ struct PipelineRunner {
 
         try commands.forEach { item in
             onStageChange?(.syncing(item.0))
-            _ = try processRunner.run("git", arguments: item.1, currentDirectory: checkoutPath, onOutput: onOutput)
+            _ = try processRunner.run("git", arguments: item.1, currentDirectory: checkoutPath, environment: environment, onOutput: onOutput)
         }
 
         let currentHead = try processRunner
@@ -422,11 +730,19 @@ struct PipelineRunner {
             .output
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if currentHead != sha {
-            onOutput?("Branch advanced during sync from \(String(sha.prefix(7))) to \(String(currentHead.prefix(7))); using the synchronized HEAD.\n")
+        var sourceHead = currentHead
+        while true {
+            let message = try processRunner.run("git", arguments: ["show", "-s", "--format=%B", sourceHead], currentDirectory: checkoutPath).output
+            guard ShipHookFeedCommit.isManaged(message),
+                  let parent = try? processRunner.run("git", arguments: ["rev-parse", "--verify", "\(sourceHead)^1"], currentDirectory: checkoutPath).output.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                break
+            }
+            sourceHead = parent
         }
-
-        return currentHead
+        if sourceHead != sha {
+            onOutput?("Branch advanced during sync from \(String(sha.prefix(7))) to \(String(sourceHead.prefix(7))); using the synchronized source commit.\n")
+        }
+        return sourceHead
     }
 
     private func resolvedSynchronizedSnapshot(
@@ -466,6 +782,8 @@ struct PipelineRunner {
         _ xcode: XcodeBuildConfiguration,
         workingDirectory: String,
         environment: [String: String],
+        buildVersionOverride: String? = nil,
+        adHocSigning: Bool = false,
         onOutput: ((String) -> Void)?
     ) throws -> (artifactPath: String, log: String) {
         let fileManager = FileManager.default
@@ -500,9 +818,35 @@ struct PipelineRunner {
             "archive",
             "-archivePath", archivePath
         ]
-        arguments += signingOverrideArguments(for: repository)
+        if adHocSigning {
+            arguments += [
+                "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY=-",
+                "DEVELOPMENT_TEAM=", "PROVISIONING_PROFILE_SPECIFIER=", "AD_HOC_CODE_SIGNING_ALLOWED=YES"
+            ]
+        } else {
+            arguments += signingOverrideArguments(for: repository)
+        }
+        if let buildVersionOverride {
+            arguments.append("CURRENT_PROJECT_VERSION=\(buildVersionOverride)")
+        }
 
-        let archiveResult = try processRunner.run("xcodebuild", arguments: arguments, currentDirectory: workingDirectory, environment: environment, onOutput: onOutput)
+        let bundleIdentifier = try BundleIdentifierOverride.validated(xcode.bundleIdentifierOverride)
+        if let bundleIdentifier {
+            let settingsOutput = try xcodeTools.run(
+                .xcodebuild, arguments: arguments + ["-showBuildSettings", "-json"],
+                currentDirectory: workingDirectory, environment: environment
+            ).output
+            let data = try extractJSONData(from: settingsOutput)
+            let settings = try JSONDecoder().decode([BundleIdentifierOverride.TargetSettings].self, from: data)
+            try BundleIdentifierOverride.apply(
+                bundleIdentifier, xcode: xcode, settings: settings,
+                checkout: URL(fileURLWithPath: repository.localCheckoutPath, isDirectory: true)
+            )
+            onOutput?("Archiving the app with bundle ID \(bundleIdentifier).\n")
+        }
+
+        let archiveResult = try xcodeTools.run(.xcodebuild, arguments: arguments, currentDirectory: workingDirectory, environment: environment, onOutput: onOutput)
+        if let bundleIdentifier { try BundleIdentifierOverride.verify(bundleIdentifier, at: artifactPath) }
         return (artifactPath, archiveResult.output)
     }
 
@@ -575,17 +919,21 @@ struct PipelineRunner {
         onOutput: ((String) -> Void)?
     ) throws {
         let statusOutput = try processRunner
-            .run("git", arguments: ["status", "--porcelain"], currentDirectory: checkoutPath)
+            .run("git", arguments: ["status", "--porcelain", "-z", "--untracked-files=all"], currentDirectory: checkoutPath)
             .output
 
         var trackedPathsToRestore: [String] = []
         var untrackedPathsToRemove: [String] = []
 
-        for line in statusOutput.split(separator: "\n", omittingEmptySubsequences: true) {
-            let text = String(line)
-            guard text.count >= 4 else { continue }
-            let status = String(text.prefix(2))
-            let path = String(text.dropFirst(3))
+        var records = statusOutput.split(separator: "\0").makeIterator()
+        while let record = records.next() {
+            guard record.count >= 4 else { continue }
+            let status = record.prefix(2)
+            if status.contains("R") || status.contains("C") {
+                _ = records.next()
+                continue
+            }
+            let path = String(record.dropFirst(3))
 
             guard isShipHookGeneratedDocsPath(path) else {
                 continue
@@ -619,10 +967,12 @@ struct PipelineRunner {
     }
 
     private func isShipHookGeneratedDocsPath(_ relativePath: String) -> Bool {
-        relativePath == "docs/appcast.xml"
-            || relativePath == "docs/beta/appcast.xml"
-            || relativePath.hasPrefix("docs/release-notes/")
-            || relativePath.hasPrefix("docs/beta/release-notes/")
+        let path = relativePath.split(separator: "/")
+        let feedPath = path.starts(with: ["docs", "apps"]) && path.count > 3
+            ? path.dropFirst(3) : path.dropFirst()
+        guard path.first == "docs" else { return false }
+        let channelPath = feedPath.first == "beta" ? feedPath.dropFirst() : feedPath
+        return channelPath.elementsEqual(["appcast.xml"]) || channelPath.first == "release-notes"
     }
 
     private func resolvedReleaseNotesSource(
@@ -637,7 +987,7 @@ struct PipelineRunner {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .nilIfEmpty ?? "Release"
 
-        let isMergeCommit = (try? isMergeCommit(at: checkoutPath)) ?? false
+        let isMergeCommit = (try? isMergeCommit(snapshot.sha, at: checkoutPath)) ?? false
         guard isMergeCommit else {
             return ReleaseNotesSource(
                 sha: snapshot.sha,
@@ -647,7 +997,7 @@ struct PipelineRunner {
             )
         }
 
-        let fallback = try nearestNonMergeCommit(for: repository, in: checkoutPath)
+        let fallback = try nearestNonMergeCommit(for: repository, startingAt: snapshot.sha, in: checkoutPath)
         guard let fallback, !fallback.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return ReleaseNotesSource(
                 sha: snapshot.sha,
@@ -660,9 +1010,9 @@ struct PipelineRunner {
         return fallback
     }
 
-    private func isMergeCommit(at checkoutPath: String) throws -> Bool {
+    private func isMergeCommit(_ sha: String, at checkoutPath: String) throws -> Bool {
         let parents = try processRunner
-            .run("git", arguments: ["show", "-s", "--format=%P", "HEAD"], currentDirectory: checkoutPath)
+            .run("git", arguments: ["show", "-s", "--format=%P", sha], currentDirectory: checkoutPath)
             .output
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .split(separator: " ")
@@ -671,10 +1021,11 @@ struct PipelineRunner {
 
     private func nearestNonMergeCommit(
         for repository: RepositoryConfiguration,
+        startingAt sha: String,
         in checkoutPath: String
     ) throws -> ReleaseNotesSource? {
         let output = try processRunner
-            .run("git", arguments: ["log", "--no-merges", "-n", "1", "--format=%H%x1f%s%x1f%b", "HEAD"], currentDirectory: checkoutPath)
+            .run("git", arguments: ["log", "--no-merges", "-n", "1", "--format=%H%x1f%s%x1f%b", sha], currentDirectory: checkoutPath)
             .output
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -752,10 +1103,7 @@ struct PipelineRunner {
         version: String
     ) -> String? {
         let normalizedVersion = sanitizedFilenameComponent(version)
-        let docsRoot = "\(checkoutPath)/docs"
-        let path = releaseChannel == .beta
-            ? "\(docsRoot)/beta/release-notes/\(normalizedVersion).html"
-            : "\(docsRoot)/release-notes/\(normalizedVersion).html"
+        let path = "\(checkoutPath)/\(repository.channelDirectory(releaseChannel))/release-notes/\(normalizedVersion).html"
 
         guard FileManager.default.fileExists(atPath: path),
               let attributes = try? FileManager.default.attributesOfItem(atPath: path),
@@ -1033,28 +1381,32 @@ struct PipelineRunner {
             currentDirectory: checkoutPath,
             onOutput: onOutput
         )
-        let submitResult = try processRunner.run(
-            "xcrun",
+        let submitResult = try xcodeTools.run(
+            .xcrun,
             arguments: ["notarytool", "submit", uploadPath, "--keychain-profile", profile, "--wait", "--output-format", "json"],
             currentDirectory: checkoutPath,
+            environment: repository.environment,
             onOutput: onOutput
         )
         try validateNotarizationSubmission(
             submitResult.output,
             profile: profile,
             checkoutPath: checkoutPath,
+            environment: repository.environment,
             onOutput: onOutput
         )
-        _ = try processRunner.run(
-            "xcrun",
+        _ = try xcodeTools.run(
+            .xcrun,
             arguments: ["stapler", "staple", artifactPath],
             currentDirectory: checkoutPath,
+            environment: repository.environment,
             onOutput: onOutput
         )
-        _ = try processRunner.run(
-            "xcrun",
+        _ = try xcodeTools.run(
+            .xcrun,
             arguments: ["stapler", "validate", artifactPath],
             currentDirectory: checkoutPath,
+            environment: repository.environment,
             onOutput: onOutput
         )
     }
@@ -1063,6 +1415,7 @@ struct PipelineRunner {
         _ output: String,
         profile: String,
         checkoutPath: String,
+        environment: [String: String],
         onOutput: ((String) -> Void)?
     ) throws {
         guard
@@ -1081,10 +1434,11 @@ struct PipelineRunner {
         var message = "Apple notarization failed with status \(status.isEmpty ? "Unknown" : status)."
 
         if !submissionID.isEmpty {
-            let logResult = try? processRunner.run(
-                "xcrun",
+            let logResult = try? xcodeTools.run(
+                .xcrun,
                 arguments: ["notarytool", "log", submissionID, "--keychain-profile", profile, "--output-format", "json"],
                 currentDirectory: checkoutPath,
+                environment: environment,
                 onOutput: onOutput
             )
             if let logOutput = logResult?.output,
@@ -1297,7 +1651,7 @@ struct PipelineRunner {
         checkoutPath: String,
         expectedExtension: String
     ) throws -> String {
-        let settings = try fetchBuildSettings(xcode: xcode, checkoutPath: checkoutPath)
+        let settings = try fetchBuildSettings(xcode: xcode, environment: repository.environment)
         let sourceRoot = (settings["SRCROOT"] ?? checkoutPath).expandingTildeInPath
         let appIconName = settings["ASSETCATALOG_COMPILER_APPICON_NAME"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1327,7 +1681,7 @@ struct PipelineRunner {
         )
     }
 
-    private func fetchBuildSettings(xcode: XcodeBuildConfiguration, checkoutPath: String) throws -> [String: String] {
+    private func fetchBuildSettings(xcode: XcodeBuildConfiguration, environment: [String: String]) throws -> [String: String] {
         var arguments: [String] = []
         let commandDirectory: String
         if let workspacePath = xcode.sanitizedWorkspacePath?.expandingTildeInPath, !workspacePath.isEmpty {
@@ -1345,7 +1699,7 @@ struct PipelineRunner {
         }
 
         arguments += ["-scheme", xcode.scheme, "-configuration", xcode.configuration, "-showBuildSettings", "-json"]
-        let output = try processRunner.run("xcodebuild", arguments: arguments, currentDirectory: commandDirectory).output
+        let output = try xcodeTools.run(.xcodebuild, arguments: arguments, currentDirectory: commandDirectory, environment: environment).output
         let data = try extractJSONData(from: output)
         let decoded = try JSONDecoder().decode([PipelineBuildSettingsResponse].self, from: data)
         return decoded.first?.buildSettings ?? [:]
@@ -1535,8 +1889,8 @@ struct PipelineRunner {
 
         let fm = FileManager.default
         let candidateDirectories = [
-            "\(checkoutPath)/release-artifacts",
-            "\(workingDirectory)/release-artifacts",
+            "\(checkoutPath)/\(repository.artifactDirectory)",
+            "\(workingDirectory)/\(repository.artifactDirectory)",
         ]
         for directory in candidateDirectories {
             let path = "\(directory.expandingTildeInPath)/\(expectedZip)"
@@ -1566,11 +1920,6 @@ struct PipelineRunner {
             return trimmedName
         }
         return repository.repo
-    }
-
-    private func releaseTag(for version: String, channel: ReleaseChannel) -> String {
-        let suffix = channel == .beta ? "-beta" : ""
-        return "v\(version)\(suffix)"
     }
 
     private func githubReleaseExists(
@@ -1605,7 +1954,7 @@ struct PipelineRunner {
             return .unknown
         }
 
-        let tag = releaseTag(for: version, channel: releaseChannel)
+        let tag = repository.releaseTag(version: version, channel: releaseChannel)
         do {
             _ = try processRunner.run(
                 "gh",

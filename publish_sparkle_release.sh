@@ -50,6 +50,7 @@ PAGES_BASE_URL=""
 WORKING_DIR="$(pwd)"
 SKIP_APPCAST_COMMIT=0
 UPLOAD_ONLY=0
+SKIP_SPARKLE="${SHIPHOOK_GITHUB_ONLY_RELEASE:-0}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -151,7 +152,7 @@ resolve_path() {
   python3 - <<'PY' "$input"
 import os
 import sys
-print(os.path.abspath(os.path.expanduser(sys.argv[1])))
+print(os.path.realpath(os.path.expanduser(sys.argv[1])))
 PY
 }
 
@@ -161,11 +162,32 @@ DOCS_DIR="${DOCS_DIR:-$WORKING_DIR/docs}"
 RELEASES_DIR="${RELEASES_DIR:-$WORKING_DIR/release-artifacts}"
 DOCS_DIR="$(resolve_path "$DOCS_DIR")"
 RELEASES_DIR="$(resolve_path "$RELEASES_DIR")"
+RELEASE_NAMESPACE="${SHIPHOOK_RELEASE_NAMESPACE:-}"
+if [[ -n "$RELEASE_NAMESPACE" ]]; then
+  if [[ ! "$RELEASE_NAMESPACE" =~ ^[a-z0-9][a-z0-9-]{0,63}$ || "$RELEASE_NAMESPACE" == *- ]]; then
+    echo "Invalid release namespace: $RELEASE_NAMESPACE" >&2
+    exit 1
+  fi
+  DOCS_DIR="$DOCS_DIR/apps/$RELEASE_NAMESPACE"
+  RELEASES_DIR="$RELEASES_DIR/$RELEASE_NAMESPACE"
+  TAG_PREFIX="${RELEASE_NAMESPACE}-v"
+fi
 APPCAST_DIR="$DOCS_DIR"
 if [[ "$CHANNEL" == "beta" ]]; then
   APPCAST_DIR="$DOCS_DIR/beta"
 fi
 APPCAST_PATH="$APPCAST_DIR/appcast.xml"
+
+if [[ -n "${SHIPHOOK_FEED_BRANCH:-}" && "$SKIP_APPCAST_COMMIT" -eq 0 && "$UPLOAD_ONLY" -eq 0 && "$SKIP_SPARKLE" -eq 0 ]]; then
+  current_source_branch="$(git -C "$WORKING_DIR" rev-parse --abbrev-ref HEAD)"
+  if [[ "$SHIPHOOK_FEED_BRANCH" != "$current_source_branch" ]]; then
+    git check-ref-format "refs/heads/$SHIPHOOK_FEED_BRANCH"
+    if ! git -C "$WORKING_DIR" ls-remote --exit-code origin "refs/heads/$SHIPHOOK_FEED_BRANCH" >/dev/null; then
+      echo "Could not find the appcast publishing branch $SHIPHOOK_FEED_BRANCH on origin." >&2
+      exit 1
+    fi
+  fi
+fi
 
 if [[ ! -e "$ARTIFACT" ]]; then
   echo "Artifact not found: $ARTIFACT" >&2
@@ -206,7 +228,7 @@ find_generate_appcast() {
 }
 
 GENERATE_APPCAST=""
-if [[ "$UPLOAD_ONLY" -eq 0 ]]; then
+if [[ "$UPLOAD_ONLY" -eq 0 && "$SKIP_SPARKLE" -eq 0 ]]; then
   GENERATE_APPCAST="$(find_generate_appcast)"
   if [[ -z "${GENERATE_APPCAST:-}" || ! -x "$GENERATE_APPCAST" ]]; then
     echo "Could not find Sparkle's generate_appcast tool." >&2
@@ -234,9 +256,15 @@ fi
 TAG="${TAG_PREFIX}${VERSION}${TAG_SUFFIX}"
 DOWNLOAD_URL_BASE="${DOWNLOAD_URL_BASE:-https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${TAG}}"
 PAGES_BASE_URL="${PAGES_BASE_URL:-https://${REPO_OWNER}.github.io/${REPO_NAME}}"
+if [[ -n "$RELEASE_NAMESPACE" ]]; then
+  PAGES_BASE_URL="${PAGES_BASE_URL%/}/apps/$RELEASE_NAMESPACE"
+fi
 CHANNEL_PAGES_BASE_URL="$PAGES_BASE_URL"
 if [[ "$CHANNEL" == "beta" ]]; then
   CHANNEL_PAGES_BASE_URL="${PAGES_BASE_URL}/beta"
+fi
+if [[ -n "$RELEASE_NAMESPACE" && "${SHIPHOOK_APPCAST_URL:-}" == http*://*/appcast.xml ]]; then
+  CHANNEL_PAGES_BASE_URL="${SHIPHOOK_APPCAST_URL%/appcast.xml}"
 fi
 if [[ "$CHANNEL" == "beta" ]]; then
   RELEASE_TITLE="${RELEASE_TITLE:-${APP_NAME} ${VERSION} Beta}"
@@ -529,7 +557,7 @@ for asset in json.load(sys.stdin):
   fi
 }
 
-if [[ "$UPLOAD_ONLY" -eq 0 ]]; then
+if [[ "$UPLOAD_ONLY" -eq 0 && "$SKIP_SPARKLE" -eq 0 ]]; then
   cp "$ARCHIVE_PATH" "$TMP_DIR/"
 
   if [[ -n "$RELEASE_NOTES_PATH" ]]; then
@@ -577,7 +605,11 @@ if [[ "$UPLOAD_ONLY" -eq 0 ]]; then
   fi
 else
   SKIP_APPCAST_COMMIT=1
-  echo "Upload-only mode enabled; skipping appcast generation and commit."
+  echo "Skipping appcast generation and commit."
+  if [[ "$SKIP_SPARKLE" -eq 1 && -z "$GITHUB_RELEASE_NOTES_PATH" && -n "$RELEASE_NOTES_PATH" ]]; then
+    GITHUB_RELEASE_NOTES_PATH="$TMP_DIR/github-release-notes.md"
+    make_github_release_notes "$RELEASE_NOTES_PATH" "$GITHUB_RELEASE_NOTES_PATH"
+  fi
 fi
 
 publish_release_if_possible() {
@@ -590,11 +622,19 @@ publish_release_if_possible() {
 
   local gh_bin
   if ! gh_bin="$(find_gh)"; then
+    if [[ "${SHIPHOOK_PINNED_RELEASE:-}" == "1" ]]; then
+      echo "Publishing requires the GitHub CLI on the build Mac." >&2
+      return 1
+    fi
     echo "Skipping GitHub Release publish: gh is not installed."
     return 0
   fi
 
   if ! "$gh_bin" auth status >/dev/null 2>&1; then
+    if [[ "${SHIPHOOK_PINNED_RELEASE:-}" == "1" ]]; then
+      echo "Publishing requires an authenticated GitHub CLI on the build Mac." >&2
+      return 1
+    fi
     echo "Skipping GitHub Release publish: gh is not authenticated."
     return 0
   fi
@@ -606,15 +646,30 @@ publish_release_if_possible() {
     notes_args=(--notes "$RELEASE_TITLE")
   fi
 
+  local release_args=(release create "$TAG" --repo "${REPO_OWNER}/${REPO_NAME}" --title "$RELEASE_TITLE" "${notes_args[@]}")
+  if [[ "${SHIPHOOK_PINNED_RELEASE:-}" == "1" ]]; then
+    local target="${SHIPHOOK_SHA:-}"
+    if [[ ! "$target" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "The pinned release requires a full commit SHA." >&2
+      return 1
+    fi
+    local tagged_commit
+    tagged_commit="$(git -C "$WORKING_DIR" rev-parse --verify "refs/tags/${TAG}^{commit}" 2>/dev/null || true)"
+    if [[ -n "$tagged_commit" && "$tagged_commit" != "$target" ]]; then
+      echo "Existing tag $TAG points to a different commit." >&2
+      return 1
+    fi
+    release_args+=(--target "$target")
+  fi
+
   if "$gh_bin" release view "$TAG" --repo "${REPO_OWNER}/${REPO_NAME}" >/dev/null 2>&1; then
     echo "Uploading asset to existing GitHub Release ${TAG}..."
   else
     echo "Creating GitHub Release ${TAG}..."
     if [[ "$CHANNEL" == "beta" ]]; then
-      "$gh_bin" release create "$TAG" --repo "${REPO_OWNER}/${REPO_NAME}" --title "$RELEASE_TITLE" "${notes_args[@]}" --prerelease
-    else
-      "$gh_bin" release create "$TAG" --repo "${REPO_OWNER}/${REPO_NAME}" --title "$RELEASE_TITLE" "${notes_args[@]}"
+      release_args+=(--prerelease)
     fi
+    "$gh_bin" "${release_args[@]}"
   fi
 
   echo "Uploading ${ASSET_NAME} to GitHub Release ${TAG}..."
@@ -623,7 +678,7 @@ publish_release_if_possible() {
 
 publish_release_if_possible
 
-publish_appcast_commit_if_possible() {
+publish_appcast_commit_if_possible() (
   if [[ "$SKIP_APPCAST_COMMIT" -eq 1 ]]; then
     echo "Skipping appcast git commit/push by request."
     return 0
@@ -644,17 +699,42 @@ publish_appcast_commit_if_possible() {
     files_to_add+=("$APPCAST_DIR/release-notes/${VERSION}.html")
   fi
 
-  git -C "$WORKING_DIR" add -- "${files_to_add[@]}"
-
-  if git -C "$WORKING_DIR" diff --cached --quiet; then
-    echo "No appcast documentation changes to commit."
+  local current_branch feed_branch commit_directory
+  current_branch="$(git -C "$WORKING_DIR" rev-parse --abbrev-ref HEAD)"
+  feed_branch="${SHIPHOOK_FEED_BRANCH:-$current_branch}"
+  if [[ -z "$feed_branch" || "$feed_branch" == "HEAD" ]]; then
+    echo "Skipping appcast git push: repository is not on a branch."
     return 0
   fi
 
-  local current_branch
-  current_branch="$(git -C "$WORKING_DIR" rev-parse --abbrev-ref HEAD)"
-  if [[ -z "$current_branch" || "$current_branch" == "HEAD" ]]; then
-    echo "Skipping appcast git push: repository is not on a branch."
+  git check-ref-format "refs/heads/$feed_branch"
+  commit_directory="$WORKING_DIR"
+  if [[ "$feed_branch" != "$current_branch" ]]; then
+    local checkout_root feed_checkout source relative_path
+    checkout_root="$(git -C "$WORKING_DIR" rev-parse --show-toplevel)"
+    local remote_ref="refs/remotes/origin/$feed_branch"
+    git -C "$checkout_root" fetch --no-tags origin "+refs/heads/$feed_branch:$remote_ref"
+    feed_checkout="$(mktemp -d "${TMPDIR:-/tmp}/shiphook-feed.XXXXXX")"
+    trap 'git -C "$checkout_root" worktree remove --force "$feed_checkout" >/dev/null 2>&1 || rmdir "$feed_checkout" 2>/dev/null || true' EXIT
+    git -C "$checkout_root" worktree add --detach "$feed_checkout" "$remote_ref"
+    commit_directory="$feed_checkout"
+    local feed_files=()
+    for source in "${files_to_add[@]}"; do
+      if [[ "$source" != "$checkout_root/"* ]]; then
+        echo "Appcast output must be inside the repository to use a separate publishing branch." >&2
+        return 1
+      fi
+      relative_path="${source#"$checkout_root/"}"
+      mkdir -p "$feed_checkout/$(dirname "$relative_path")"
+      cp "$source" "$feed_checkout/$relative_path"
+      feed_files+=("$feed_checkout/$relative_path")
+    done
+    files_to_add=("${feed_files[@]}")
+  fi
+
+  git -C "$commit_directory" add -- "${files_to_add[@]}"
+  if git -C "$commit_directory" diff --cached --quiet -- "${files_to_add[@]}"; then
+    echo "No appcast documentation changes to commit."
     return 0
   fi
 
@@ -663,13 +743,13 @@ publish_appcast_commit_if_possible() {
     channel_prefix="beta "
   fi
   local commit_message="chore(shiphook): update ${channel_prefix}appcast for ${APP_NAME} ${VERSION} [shiphook skip]"
-  git -C "$WORKING_DIR" commit -m "$commit_message"
-  git -C "$WORKING_DIR" push origin "$current_branch"
-}
+  git -C "$commit_directory" commit -m "$commit_message" --only -- "${files_to_add[@]}"
+  git -C "$commit_directory" push origin "HEAD:refs/heads/$feed_branch"
+)
 
 publish_appcast_commit_if_possible
 
-if [[ "$UPLOAD_ONLY" -eq 0 ]]; then
+if [[ "$UPLOAD_ONLY" -eq 0 && "$SKIP_SPARKLE" -eq 0 ]]; then
   echo "Updated appcast: $APPCAST_PATH"
 fi
 echo "Archive: $ARCHIVE_PATH"

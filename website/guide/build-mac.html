@@ -1,0 +1,26 @@
+<p class="lede">Prepare a dedicated Mac, add a GitHub repository, and verify the first build before enabling automatic releases.</p>
+<h2 id="prerequisites">Prepare the build Mac</h2>
+<ul>
+  <li>Run ShipHook on macOS 26 or later under the user who owns the Git checkout and can access the signing keychain. The public ShipHook website can run in Docker. The build agent needs macOS, Xcode and the user keychain.</li>
+  <li>Install full Xcode, open it once to finish setup, and install GitHub CLI for the bundled GitHub release workflow. Use a shared Xcode scheme with an Archive action and a Release configuration. Commit the shared scheme to Git.</li>
+  <li>Give the build user access to the source repository. Confirm it can fetch and, for publishing, that its Git credentials can push generated appcast commits to the publishing branch. Confirm <code>gh auth status</code> under the same account.</li>
+  <li>Install a Developer ID Application identity, configure a notarisation profile, and set up the target app’s Sparkle key. See <a href="/wiki/signing/">Signing and notarisation</a> and <a href="/wiki/publishing/">Publishing and Sparkle</a>.</li>
+</ul>
+<pre><code>xcode-select -p
+xcodebuild -version
+gh auth status
+git -C ~/Builds/YourApp ls-remote origin refs/heads/main
+xcodebuild -list -project ~/Builds/YourApp/YourApp.xcodeproj</code></pre>
+<p>If <code>xcode-select -p</code> reports the standalone Command Line Tools, use ShipHook’s chooser to select your Xcode installation. For a one-off Terminal check, set <code>DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer</code> for the command.</p>
+<h2 id="add-repository">Add a repository</h2>
+<ol>
+  <li>Create a dedicated checkout on the build Mac. Keep your day-to-day edits in a separate clone because the agent syncs its checkout to the configured remote branch.</li>
+  <li>Open ShipHook, select <strong>Add Repository</strong>, then <strong>Browse…</strong> and choose the checkout. Verify the detected GitHub owner, repository and source branch.</li>
+  <li>Choose the shared Archive scheme for the app. If the repo contains multiple independently distributed apps, select a scheme per app and check the release namespace, tag prefix and appcast URL for each entry.</li>
+  <li>In the repository’s signing settings, choose the Developer ID Application identity, team, and notarisation profile. Confirm the scheme, artifact path and publishing branch.</li>
+  <li>Start in manual release mode. Save the repository, create a project token in the dashboard, and use <a href="/wiki/developer/">Build for Testing</a> to verify a signed ZIP privately.</li>
+</ol>
+<aside class="callout"><strong>Manual release mode</strong><p>Check Now can build and publish if the branch has a buildable update. Use a private developer job when the goal is to inspect a signed artifact before releasing.</p></aside>
+<h2 id="automation">Enable recurring releases</h2>
+<p>Switch the repository to automated mode when new eligible commits on its source branch should trigger releases. Set the polling interval, generated data retention and automatic pause behaviour in settings. Enable Launch at Login for a Mac that stays signed in. Keep the build user’s keychain available across restarts and test the first release after changing Xcode, credentials or signing settings.</p>
+<p>ShipHook stores its main configuration at <code>~/Library/Application Support/ShipHook/config.json</code>. Review logs in the app or dashboard, and back up configuration and signing material according to your team’s process.</p>

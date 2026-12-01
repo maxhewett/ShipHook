@@ -1,0 +1,24 @@
+<p class="lede">Use the build agent’s API to read status and integrate with CI. Open <code>/api</code> on the agent for its interactive reference.</p>
+<h2 id="authenticate">Authenticate requests</h2>
+<p>In the web dashboard, create a scoped API token under <strong>Account &amp; Security</strong> or on the agent’s <code>/api</code> page. Store it in your runner’s secret store. Pass it as a bearer token over HTTPS outside loopback.</p>
+<pre><code>curl --fail-with-body \
+  -H "Authorization: Bearer $SHIPHOOK_TOKEN" \
+  https://build-dashboard.example.com/api/v1/status</code></pre>
+<h2 id="scopes">API scopes and endpoints</h2>
+<table><thead><tr><th scope="col">Scope</th><th scope="col">Typical use</th></tr></thead><tbody>
+<tr><th scope="row"><code>status</code></th><td><code>GET /api/v1/status</code>, <code>/repositories</code> or <code>/repository?id=…</code></td></tr>
+<tr><th scope="row"><code>files</code></th><td><code>GET /api/v1/log?id=…&amp;tail=200</code> and safe checkout file reads</td></tr>
+<tr><th scope="row"><code>build</code></th><td><code>POST /api/v1/check</code> or its <code>/build</code> alias</td></tr>
+<tr><th scope="row"><code>pull</code></th><td>Pull or reclone a configured checkout</td></tr>
+<tr><th scope="row"><code>admin</code></th><td>Agent restart and administrative actions</td></tr>
+<tr><th scope="row"><code>tokens</code></th><td>Token management and account security state</td></tr>
+</tbody></table>
+<pre><code>curl --fail-with-body -X POST \
+  -H "Authorization: Bearer $SHIPHOOK_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"repositoryID":"repo-abc"}' \
+  https://build-dashboard.example.com/api/v1/check</code></pre>
+<p>The build endpoint checks for buildable work and can publish according to repository settings. Use the repository ID returned by the API. Build, pull, restart and token operations are recorded in the agent’s audit log.</p>
+<h2 id="developer-jobs">Developer jobs</h2>
+<p>With a project token, read <code>GET /api/v1/developer/project</code> and list jobs at <code>GET /api/v1/developer/jobs</code>. To queue a job, post <code>repositoryID</code>, <code>branch</code>, the full Git commit SHA as <code>commit</code> and an <code>action</code> of <code>test</code>, <code>beta</code> or <code>stable</code> to the jobs endpoint. Poll for a terminal state, then fetch job logs or the private-test ZIP by job ID. A matching job request sent while the original is queued or running returns that existing job.</p>
+<p>See the repository reference for token creation, archive chunking, permissions and error behaviour. <a href="https://github.com/maxhewett/ShipHook/blob/main/API.md">ShipHook API reference</a></p>
