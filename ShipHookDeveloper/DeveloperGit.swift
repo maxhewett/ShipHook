@@ -7,6 +7,7 @@ struct DeveloperCommit: Identifiable, Equatable, Sendable {
 
 enum DeveloperHistoryRef: Hashable, Sendable {
     case head
+    case outgoing
     case local(String)
     case remote(String)
     case remoteReference(String)
@@ -16,7 +17,7 @@ enum DeveloperHistoryRef: Hashable, Sendable {
 
     var revision: String {
         switch self {
-        case .head: "HEAD"
+        case .head, .outgoing: "HEAD"
         case let .local(name): "refs/heads/\(name)"
         case let .remote(name): "refs/remotes/origin/\(name)"
         case let .remoteReference(name): "refs/remotes/\(name)"
@@ -29,6 +30,7 @@ enum DeveloperHistoryRef: Hashable, Sendable {
     var title: String {
         switch self {
         case .head: "History"
+        case .outgoing: "Waiting to Push"
         case let .local(name): name
         case let .remote(name): "origin/\(name)"
         case let .remoteReference(name): name
@@ -99,6 +101,17 @@ struct DeveloperHistoryCommit: Identifiable, Equatable, Sendable {
     let date: Date?
     let parents: [String]
     let references: String
+    var authorEmail = ""
+
+    var noReplyAvatar: URL? {
+        let suffix = "@users.noreply.github.com"
+        let address = authorEmail.lowercased()
+        guard address.hasSuffix(suffix),
+              let plus = address.firstIndex(of: "+"), plus != address.startIndex else { return nil }
+        let id = address[..<plus]
+        guard id.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return URL(string: "https://avatars.githubusercontent.com/u/\(id)?s=64")
+    }
 }
 
 struct DeveloperCommitGraph {
@@ -217,6 +230,14 @@ struct DeveloperCheckout: Sendable {
     var additionalRemotes: [DeveloperGitRemote] = []
 }
 
+struct DeveloperPushPlan: Equatable, Sendable {
+    let branch: String
+    let head: String
+    let upstream: String?
+    let replayFrom: String?
+    let beta: Bool
+}
+
 enum DeveloperBranchSync: Sendable {
     case counts(ahead: Int, behind: Int)
     case remoteUpdated
@@ -224,7 +245,7 @@ enum DeveloperBranchSync: Sendable {
 
     var hasIncoming: Bool {
         switch self {
-        case let .counts(ahead, behind): ahead == 0 && behind > 0
+        case let .counts(_, behind): behind > 0
         case .remoteUpdated: true
         case .localOnly: false
         }
@@ -259,7 +280,8 @@ enum DeveloperGit {
         let trackingHead = branch.isEmpty ? nil : try? git(["rev-parse", "--verify", remoteRef], at: path)
         let remoteHead = branch.isEmpty ? nil : releaseHead(of: remoteRef, at: path)
         let unpushed: Set<String>
-        if remoteHead != nil, let ahead = try? git(["rev-list", "--max-count=50", "\(remoteRef)..HEAD"], at: path) {
+        let outgoing = trackingHead == nil ? ["HEAD", "--not", "--remotes"] : ["\(remoteRef)..HEAD"]
+        if let ahead = try? git(["rev-list"] + outgoing, at: path) {
             unpushed = Set(ahead.split(separator: "\n").map(String.init))
         } else {
             unpushed = Set(commits.map(\.id))
@@ -381,26 +403,61 @@ enum DeveloperGit {
     }
 
     static func history(_ ref: DeveloperHistoryRef, limit: Int = 100, at path: URL) throws -> [DeveloperHistoryCommit] {
-        let revisions = ref == .head ? ["HEAD", "--branches", "--remotes", "--tags"] : [ref.revision]
+        let revisions: [String]
+        switch ref {
+        case .head: revisions = ["HEAD", "--branches", "--remotes", "--tags"]
+        case .outgoing:
+            let branch = try git(["symbolic-ref", "--quiet", "--short", "HEAD"], at: path)
+            let upstream = "refs/remotes/origin/\(branch)"
+            revisions = (try? git(["rev-parse", "--verify", upstream], at: path)) != nil
+                ? ["\(upstream)..HEAD"] : ["HEAD", "--not", "--remotes"]
+        default: revisions = [ref.revision]
+        }
         let count = if case .stash = ref { 1 } else { limit }
         let paths: [String]
         let options: [String]
         if case let .file(file, _) = ref { paths = [file]; options = ["--follow"] }
         else { paths = []; options = [] }
         let output = try git(
-            ["log", "-n", String(count), "--topo-order", "--decorate=short", "-z", "--format=%H%x00%s%x00%an%x00%aI%x00%P%x00%D"]
+            ["log", "-n", String(count), "--topo-order", "--decorate=short", "-z", "--format=%H%x00%s%x00%an%x00%aI%x00%P%x00%D%x00%ae"]
                 + options + revisions + ["--"] + paths, at: path
         )
         let fields = output.split(separator: "\0", omittingEmptySubsequences: false)
         let formatter = ISO8601DateFormatter()
-        return stride(from: 0, to: fields.count - 5, by: 6).map { index in
+        return stride(from: 0, to: max(0, fields.count - 6), by: 7).map { index in
             DeveloperHistoryCommit(
                 id: String(fields[index]), title: String(fields[index + 1]), author: String(fields[index + 2]),
                 date: formatter.date(from: String(fields[index + 3])),
                 parents: fields[index + 4].split(separator: " ").map(String.init),
-                references: String(fields[index + 5])
+                references: String(fields[index + 5]), authorEmail: String(fields[index + 6])
             )
         }
+    }
+
+    private struct GitHubCommitAuthor: Decodable {
+        struct Profile: Decodable { let avatar_url: URL }
+        let sha: String
+        let author: Profile?
+
+        var avatar: URL? {
+            guard let url = author?.avatar_url, url.scheme == "https", url.host == "avatars.githubusercontent.com" else { return nil }
+            return url
+        }
+    }
+
+    static func authorAvatars(slug: String, sha: String, at path: URL) -> [String: URL] {
+        guard let json = try? gh(["api", "--method", "GET", "repos/\(slug)/commits",
+                                  "-f", "sha=\(sha)", "-f", "per_page=100"], at: path),
+              let entries = try? JSONDecoder().decode([GitHubCommitAuthor].self, from: Data(json.utf8)) else { return [:] }
+        return entries.reduce(into: [:]) { result, entry in
+            result[entry.sha] = entry.avatar
+        }
+    }
+
+    static func authorAvatar(slug: String, sha: String, at path: URL) -> URL? {
+        guard let json = try? gh(["api", "repos/\(slug)/commits/\(sha)"], at: path),
+              let entry = try? JSONDecoder().decode(GitHubCommitAuthor.self, from: Data(json.utf8)) else { return nil }
+        return entry.avatar
     }
 
     static func commitDetails(_ id: String, at path: URL) throws -> DeveloperCommitDetails {
@@ -588,6 +645,7 @@ enum DeveloperGit {
         }
         if exists {
             _ = try git(["checkout", ours ? "--ours" : "--theirs", "--", change.path], at: checkout.path)
+            _ = try git(["add", "--", change.path], at: checkout.path)
         } else {
             _ = try git(["rm", "--", change.path], at: checkout.path)
         }
@@ -630,6 +688,23 @@ enum DeveloperGit {
             throw DeveloperJobError("The staged files changed. Refresh the checkout before committing.")
         }
         _ = try git(["commit"] + (amend ? ["--amend"] : []) + ["-m", message], at: checkout.path)
+    }
+
+    static func editOutgoingMessage(_ message: String, at checkout: DeveloperCheckout) throws {
+        try checkHead(checkout)
+        guard !checkout.branch.isEmpty, inProgress(at: checkout.path) == nil,
+              try !status(at: checkout.path).contains(where: \.isConflicted) else {
+            throw DeveloperJobError("Finish the current Git operation before editing the commit.")
+        }
+        // Refresh remote refs before rewriting a commit someone else might already have pushed.
+        _ = try git(["fetch", "--prune", "--no-tags", "origin"], at: checkout.path)
+        try checkHead(checkout)
+        let containingRefs = try git(["for-each-ref", "--contains", checkout.head, "--format=%(refname)",
+                                      "refs/remotes", "refs/tags"], at: checkout.path)
+        guard containingRefs.isEmpty else {
+            throw DeveloperJobError("This commit is already on a remote branch or has a local tag.")
+        }
+        _ = try git(["commit", "--amend", "--only", "-m", message], at: checkout.path)
     }
 
     static func switchBranch(_ name: String, trackingRemote: Bool, at checkout: DeveloperCheckout) throws {
@@ -744,13 +819,26 @@ enum DeveloperGit {
         return markers.first { FileManager.default.fileExists(atPath: directory + "/" + $0.0) }?.1
     }
 
-    static func pull(_ checkout: DeveloperCheckout) throws {
+    static func pull(_ checkout: DeveloperCheckout, integrating operation: DeveloperGitOperation? = nil) throws {
         try checkHead(checkout)
         let remote = try git(["remote", "get-url", "origin"], at: checkout.path)
         guard githubSlug(remote)?.caseInsensitiveCompare(checkout.slug) == .orderedSame else {
             throw DeveloperJobError("The GitHub origin changed. Refresh the checkout before pulling.")
         }
-        _ = try git(["pull", "--ff-only", "origin", "refs/heads/\(checkout.branch)"], at: checkout.path)
+        guard inProgress(at: checkout.path) == nil else {
+            throw DeveloperJobError("Finish the current Git operation before pulling.")
+        }
+        let options: [String]
+        switch operation {
+        case .merge, .rebase:
+            guard try status(at: checkout.path).isEmpty else {
+                throw DeveloperJobError("Commit or stash your working changes before integrating origin.")
+            }
+            options = operation == .merge ? ["--no-rebase", "--ff", "--no-edit"] : ["--rebase", "--ff"]
+        default:
+            options = ["--ff-only"]
+        }
+        _ = try git(["pull", "--no-autostash"] + options + ["origin", "refs/heads/\(checkout.branch)"], at: checkout.path)
     }
 
     private static func checkHead(_ checkout: DeveloperCheckout) throws {
@@ -765,10 +853,175 @@ enum DeveloperGit {
         _ = try git(["fetch", "--tags"] + (all ? ["--all"] : ["origin"]), at: checkout.path)
     }
 
-    static func push(_ checkout: DeveloperCheckout) throws {
+    static func preparePush(_ checkout: DeveloperCheckout, integrateFeedUpdates: Bool) throws -> DeveloperPushPlan {
         try checkHead(checkout)
         try verifyPushDestination(checkout)
-        _ = try git(["push", "origin", "\(checkout.head):refs/heads/\(checkout.branch)"], at: checkout.path)
+        guard !checkout.branch.isEmpty, inProgress(at: checkout.path) == nil else {
+            throw DeveloperJobError("Check out a branch and finish any Git operation before pushing.")
+        }
+
+        let ref = "refs/heads/\(checkout.branch)"
+        let tracking = "refs/remotes/origin/\(checkout.branch)"
+        let previous = try? git(["rev-parse", "--verify", tracking], at: checkout.path)
+        let upstream: String?
+        if try remoteBranchTip(checkout) != nil {
+            _ = try git(["fetch", "--no-tags", "origin", "+\(ref):\(tracking)"], at: checkout.path)
+            upstream = try git(["rev-parse", "--verify", tracking], at: checkout.path)
+        } else {
+            guard previous == nil else {
+                throw DeveloperJobError("The branch was removed from origin. Review GitHub’s branch history before recreating it.")
+            }
+            upstream = nil
+        }
+        try checkHead(checkout)
+
+        var replayFrom: String?
+        if let upstream {
+            if let previous, !isAncestor(previous, of: upstream, at: checkout.path) {
+                throw DeveloperJobError("Origin’s branch history changed. Review the updated history before pushing.")
+            }
+            guard let sync = compare(checkout.head, with: upstream, at: checkout.path),
+                  case let .counts(ahead, behind) = sync, ahead > 0 else {
+                throw DeveloperJobError("There are no commits waiting to push. Pull incoming commits to update the checkout.")
+            }
+            if behind > 0 {
+                guard integrateFeedUpdates,
+                      let base = try? git(["merge-base", checkout.head, upstream], at: checkout.path), !base.isEmpty,
+                      try hasOnlyFeedUpdates(from: base, through: upstream, at: checkout.path) else {
+                    throw DeveloperJobError("Origin has other changes or rewritten history. Review the branch and use Pull and Merge or Pull and Rebase before pushing.")
+                }
+                guard try !status(at: checkout.path).contains(where: { !$0.isUntracked }) else {
+                    throw DeveloperJobError("Commit or stash your staged and unstaged changes so ShipHook can integrate the incoming appcast commits.")
+                }
+                replayFrom = base
+            }
+        }
+        let message = try git(["show", "-s", "--format=%B", checkout.head, "--"], at: checkout.path).lowercased()
+        return DeveloperPushPlan(branch: checkout.branch, head: checkout.head, upstream: upstream, replayFrom: replayFrom,
+                                 beta: ["[beta]", "[shiphook beta]", "[pre-release]", "[prerelease]"].contains { message.contains($0) })
+    }
+
+    private static func hasOnlyFeedUpdates(from base: String, through tip: String, at path: URL) throws -> Bool {
+        let commits = try git(["rev-list", "--parents", "\(base)..\(tip)"], at: path).split(separator: "\n")
+        guard !commits.isEmpty else { return false }
+        for entry in commits {
+            let fields = entry.split(separator: " ").map(String.init)
+            guard fields.count == 2,
+                  ShipHookFeedCommit.isManaged(try git(["show", "-s", "--format=%B", fields[0], "--"], at: path)) else { return false }
+            let paths = try git(["diff-tree", "-r", "--no-renames", "--name-only", "-z", fields[1], fields[0], "--"], at: path)
+                .split(separator: "\0").map(String.init)
+            guard !paths.isEmpty, paths.allSatisfy(ShipHookFeedCommit.isManagedPath) else { return false }
+        }
+        return true
+    }
+
+    private static func isAncestor(_ revision: String, of tip: String, at path: URL) -> Bool {
+        (try? git(["merge-base", "--is-ancestor", revision, tip], at: path)) != nil
+    }
+
+    private static func remoteBranchTip(_ checkout: DeveloperCheckout) throws -> String? {
+        let remote = try git(["remote", "get-url", "origin"], at: checkout.path)
+        guard githubSlug(remote)?.caseInsensitiveCompare(checkout.slug) == .orderedSame else {
+            throw DeveloperJobError("The GitHub origin changed. Refresh the checkout before pushing.")
+        }
+        let output = try git(["ls-remote", "--refs", "origin", "refs/heads/\(checkout.branch)"], at: checkout.path)
+        return output.split(separator: "\t").first.map(String.init)
+    }
+
+    static func pushVersionWarnings(_ plan: DeveloperPushPlan, targets: [DeveloperPushTarget], checkout: DeveloperCheckout) -> [String] {
+        let apps = targets.filter { $0.branch == plan.branch && $0.scheme?.isEmpty == false }
+        guard !apps.isEmpty else { return [] }
+        let published = apps.map {
+            plan.beta ? ($0.publishedBetaVersion != nil || $0.publishedBetaBuild != nil)
+                : ($0.publishedVersion != nil || $0.publishedBuild != nil)
+        }
+        guard let current = readReleaseVersions(apps, at: plan.head, checkout: checkout.path) else {
+            return ["Couldn’t inspect the committed Xcode versions. Verify the version and build number before pushing."]
+        }
+        let needsBaseline = apps.indices.contains { !published[$0] }
+        let baseline = needsBaseline ? plan.upstream.flatMap { readReleaseVersions(apps, at: $0, checkout: checkout.path) } : nil
+
+        return apps.indices.compactMap { index in
+            let app = apps[index]
+            guard let version = current[index] else {
+                return "Couldn’t read the committed version and build number for \(app.name)."
+            }
+            let referenceVersion = published[index] ? (plan.beta ? app.publishedBetaVersion : app.publishedVersion) : baseline?[index]?.version
+            let referenceBuild = published[index] ? (plan.beta ? app.publishedBetaBuild : app.publishedBuild) : baseline?[index]?.build
+            let currentBuild = numericBuild(version.build)
+            let oldBuild = referenceBuild.flatMap(numericBuild)
+            let comparison = referenceVersion.map { version.version.compare($0, options: .numeric) }
+            let marketingNotAdvanced = comparison.map { $0 != .orderedDescending } ?? false
+            let willSkip = published[index] && app.skipsUnchangedBuild && !app.autoIncrementBuild &&
+                currentBuild.map { build in
+                    oldBuild.map { old in build < old || (build == old && (referenceVersion == nil || version.version == referenceVersion)) } ?? false
+                } == true
+
+            var issues: [String] = []
+            if currentBuild == nil { issues.append("build number \(version.build) needs to be numeric") }
+            if marketingNotAdvanced, let referenceVersion {
+                issues.append("version \(version.version) hasn’t advanced from \(referenceVersion)")
+            }
+            if let currentBuild, let oldBuild, currentBuild <= oldBuild, !app.autoIncrementBuild {
+                issues.append("build \(version.build) hasn’t advanced from \(referenceBuild ?? String(oldBuild))")
+            }
+            if !issues.isEmpty {
+                let warning = "For \(app.name), \(issues.joined(separator: " and "))."
+                return willSkip ? warning + " ShipHook will skip this release." : warning
+            }
+            if !published[index], plan.upstream != nil, baseline?[index] == nil {
+                return "Couldn’t compare the version and build number for \(app.name) with origin."
+            }
+            return nil
+        }
+    }
+
+    private static func numericBuild(_ build: String) -> Int? {
+        let numeric = build.lowercased()
+        let digits = numeric.hasPrefix("b") ? numeric.dropFirst() : numeric[...]
+        guard !digits.isEmpty, digits.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return Int(digits)
+    }
+
+    private static func readReleaseVersions(
+        _ apps: [DeveloperPushTarget], at revision: String, checkout: URL
+    ) -> [(version: String, build: String)?]? {
+        let worktree = FileManager.default.temporaryDirectory.appendingPathComponent("shiphook-push-\(UUID().uuidString)")
+        guard (try? git(["worktree", "add", "--detach", "--quiet", worktree.path, revision], at: checkout)) != nil else { return nil }
+        defer { _ = try? git(["worktree", "remove", "--force", worktree.path], at: checkout) }
+        let inspector = ProjectInspector()
+        return apps.map { app in
+            try? inspector.releaseVersion(at: worktree, scheme: app.scheme ?? "", product: app.product, configuration: app.configuration ?? "Release")
+        }
+    }
+
+    static func push(_ checkout: DeveloperCheckout, plan: DeveloperPushPlan? = nil) throws {
+        try checkHead(checkout)
+        try verifyPushDestination(checkout)
+        var head = checkout.head
+        if let plan {
+            guard plan.branch == checkout.branch, plan.head == checkout.head else {
+                throw DeveloperJobError("The branch changed. Review the push again.")
+            }
+            guard try remoteBranchTip(checkout) == plan.upstream else {
+                throw DeveloperJobError("Origin changed during the push review. Review the push again.")
+            }
+            try checkHead(checkout)
+            if let base = plan.replayFrom, let upstream = plan.upstream {
+                guard inProgress(at: checkout.path) == nil, try !status(at: checkout.path).contains(where: { !$0.isUntracked }) else {
+                    throw DeveloperJobError("Commit or stash your staged and unstaged changes before integrating the incoming appcast commits.")
+                }
+                _ = try git(["rebase", "--rebase-merges", "--no-update-refs", "--no-autostash", "--onto", upstream, base], at: checkout.path)
+                head = try git(["rev-parse", "HEAD"], at: checkout.path)
+                guard try remoteBranchTip(checkout) == plan.upstream else {
+                    throw DeveloperJobError("Origin changed while integrating appcast updates. Review the push again.")
+                }
+            }
+            if let upstream = plan.upstream, !isAncestor(upstream, of: head, at: checkout.path) {
+                throw DeveloperJobError("The commits do not include the reviewed origin history. Pull before pushing.")
+            }
+        }
+        _ = try git(["push", "origin", "\(head):refs/heads/\(checkout.branch)"], at: checkout.path)
     }
 
     private static func verifyPushDestination(_ checkout: DeveloperCheckout) throws {

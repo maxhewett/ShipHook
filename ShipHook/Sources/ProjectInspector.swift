@@ -34,6 +34,26 @@ struct ProjectInspector {
     private let fileManager = FileManager.default
     private let processRunner = ProcessCommandRunner()
 
+    func releaseVersion(at root: URL, scheme: String, product: String?, configuration: String) throws -> (version: String, build: String) {
+        struct Target: Decodable { let buildSettings: [String: String] }
+        guard let container = findXcodeContainers(under: root).first else { throw ProjectInspectorError.noXcodeProject }
+        let type = container.pathExtension == "xcworkspace" ? "-workspace" : "-project"
+        let output = try XcodeTools().run(.xcodebuild, arguments: [
+            type, container.path, "-scheme", scheme, "-configuration", configuration,
+            "-destination", "generic/platform=macOS", "-disableAutomaticPackageResolution", "-showBuildSettings", "-json"
+        ], currentDirectory: root.path).output
+        let settings = try JSONDecoder().decode([Target].self, from: extractJSON(from: output)).map(\.buildSettings)
+            .filter { $0["WRAPPER_EXTENSION"] == "app" }
+        let match = product.flatMap { product in
+            settings.first { $0["PRODUCT_NAME"] == product || $0["FULL_PRODUCT_NAME"] == "\(product).app" }
+        } ?? (settings.count == 1 ? settings.first : nil)
+        guard let match, let version = match["MARKETING_VERSION"], let build = match["CURRENT_PROJECT_VERSION"],
+              !version.isEmpty, !build.isEmpty else {
+            throw DeveloperJobError("Could not read the version and build number for \(scheme).")
+        }
+        return (version, build)
+    }
+
     func inspect(localCheckoutPath: String) throws -> ProjectInspectionResult {
         let root = (localCheckoutPath as NSString).expandingTildeInPath
         var isDirectory: ObjCBool = false

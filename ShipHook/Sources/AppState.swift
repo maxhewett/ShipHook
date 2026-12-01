@@ -40,6 +40,8 @@ final class AppState: ObservableObject {
     @Published private(set) var buildCommitAuthorAvatarURLs: [String: URL] = [:]
     @Published private(set) var buildCommitAuthorProfileURLs: [String: URL] = [:]
     @Published private(set) var latestPublishedVersions: [String: AppcastVersion] = [:]
+    private var latestPublishedBetaVersions: [String: AppcastVersion] = [:]
+    private var publishedVersionsRefresh: UUID?
     @Published private(set) var releasesByRepository: [String: [GitHubReleaseSummary]] = [:]
     @Published private(set) var releaseExplorerErrors: [String: String] = [:]
     @Published private(set) var releaseExplorerLoadingRepositoryIDs: Set<String> = []
@@ -70,6 +72,7 @@ final class AppState: ObservableObject {
     private var buildCommitAuthorLookupInFlightKeys: Set<String> = []
     private var pollingTask: Task<Void, Never>?
     private var inFlightBuilds: Set<String> = []
+    private var checkingRepositoryIDs: Set<String> = []
     private var queuedBuilds: [String: (repository: RepositoryConfiguration, snapshot: GitHubBranchSnapshot)] = [:]
     private var queuedBuildOrder: [String] = []
     private var activeBuildRepositoryID: String? {
@@ -345,6 +348,7 @@ final class AppState: ObservableObject {
             buildHistoryByRepository.removeValue(forKey: repositoryID)
             latestBuildByRepository.removeValue(forKey: repositoryID)
             latestPublishedVersions.removeValue(forKey: repositoryID)
+            latestPublishedBetaVersions.removeValue(forKey: repositoryID)
             releasesByRepository.removeValue(forKey: repositoryID)
             webIconDataByRepositoryID.removeValue(forKey: repositoryID)
             releaseExplorerErrors.removeValue(forKey: repositoryID)
@@ -436,27 +440,49 @@ final class AppState: ObservableObject {
         let siblings = (configuration.repositories + alsoAdding).filter {
             $0.owner.caseInsensitiveCompare(owner) == .orderedSame && $0.repo.caseInsensitiveCompare(repo) == .orderedSame
         }
-        if useReleaseNamespace || !siblings.isEmpty {
+        let isShipHookRepository = "\(owner)/\(repo)".caseInsensitiveCompare("maxhewett/ShipHook") == .orderedSame
+        let isShipHookServer = isShipHookRepository && scheme == "ShipHook"
+        let isShipHookDeveloper = isShipHookRepository && scheme == "ShipHook Developer"
+        if isShipHookDeveloper || (!isShipHookServer && (useReleaseNamespace || !siblings.isEmpty)) {
             let base = RepositoryConfiguration.suggestedReleaseNamespace(for: scheme)
             let suggested = base.isEmpty ? "app" : base
             let taken = Set(siblings.compactMap(\.releaseNamespace))
             var namespace = suggested
-            var suffix = 2
-            while taken.contains(namespace) {
-                namespace = "\(suggested)-\(suffix)"
-                suffix += 1
+            if !isShipHookDeveloper {
+                var suffix = 2
+                while taken.contains(namespace) {
+                    namespace = "\(suggested)-\(suffix)"
+                    suffix += 1
+                }
             }
             repository.releaseNamespace = namespace
             let archive = defaultArchivePath(appName: "\(safeName)-\(namespace)")
             repository.xcode?.archivePath = archive
             repository.xcode?.artifactPath = "\(archive)/Products/Applications/\(appName).app"
-            let feedURL = repository.defaultFeedURL()
+            let feedURL = isShipHookDeveloper ? "https://maxhewett.github.io/ShipHook/apps/shiphook-developer/appcast.xml"
+                : repository.defaultFeedURL()
             repository.sparkle?.appcastURL = feedURL
             repository.releaseNotesPath = nil
         }
         let publishingBranch = feedBranch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        repository.feedBranch = publishingBranch.isEmpty ? nil : publishingBranch
+        repository.feedBranch = publishingBranch.isEmpty
+            ? siblings.first(where: { $0.githubOnlyReleases != true })?.publishingBranch ?? (isShipHookRepository ? "main" : nil)
+            : publishingBranch
+        if isShipHookDeveloper {
+            repository.releaseMode = .manual
+            repository.developerArchiveBundleID = "com.example.ShipHookDeveloper"
+        }
         return repository
+    }
+
+    func configuredApp(
+        scheme: String, owner: String, repo: String, branch: String
+    ) -> RepositoryConfiguration? {
+        configuration.repositories.first {
+            $0.owner.caseInsensitiveCompare(owner) == .orderedSame
+                && $0.repo.caseInsensitiveCompare(repo) == .orderedSame
+                && $0.branch == branch && $0.buildMode == .xcodeArchive && $0.xcode?.scheme == scheme
+        }
     }
 
     func validateReleaseDestination(_ repository: RepositoryConfiguration, alsoAdding: [RepositoryConfiguration] = []) throws {
@@ -824,6 +850,10 @@ final class AppState: ObservableObject {
                     fallbackBranch: submission.fallbackBranch,
                     selectedScheme: submission.selectedScheme
                 )
+                if configuredApp(scheme: repository.xcode?.scheme ?? "", owner: repository.owner,
+                                 repo: repository.repo, branch: repository.branch) != nil {
+                    throw DeveloperJobError("This Xcode scheme and branch are already configured. Open the existing project to change its release settings.")
+                }
                 repository.xcode?.bundleIdentifierOverride = try BundleIdentifierOverride.validated(submission.bundleIdentifierOverride)
                 try validateReleaseDestination(repository)
                 _ = addRepository(repository)
@@ -1287,25 +1317,12 @@ final class AppState: ObservableObject {
 
         do {
             var combinedOutput = ""
-            combinedOutput += try processRunner.run(
-                "git",
-                arguments: ["fetch", "origin", repository.branch],
-                currentDirectory: checkoutPath
-            ).output
-            combinedOutput += try processRunner.run(
-                "git",
-                arguments: ["checkout", repository.branch],
-                currentDirectory: checkoutPath
-            ).output
-            combinedOutput += try processRunner.run(
-                "git",
-                arguments: ["pull", "--ff-only", "origin", repository.branch],
-                currentDirectory: checkoutPath
-            ).output
-            let sha = try? processRunner
-                .run("git", arguments: ["rev-parse", "HEAD"], currentDirectory: checkoutPath)
-                .output
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let environment = repository.usesManagedCheckout
+                ? GitHubGitAuthentication.environment(owner: repository.owner, repository: repository.repo, token: githubToken(for: repository))
+                : [:]
+            let sha = try pipelineRunner.syncRepository(repository, checkoutPath: checkoutPath, environment: environment, onOutput: {
+                combinedOutput += $0
+            })
             updateState(for: repositoryID) {
                 $0.activity = .idle
                 $0.buildPhase = .idle
@@ -1313,12 +1330,8 @@ final class AppState: ObservableObject {
                 $0.lastLog = tailLines(from: combinedOutput, limit: 120)
                 $0.lastLogPath = "\(checkoutPath)/.shiphook/logs/\(repositoryID)-latest.log"
                 $0.lastError = nil
-                if let sha, !sha.isEmpty {
-                    $0.lastSeenSHA = sha
-                    $0.summary = "Pulled latest commit \(sha.prefix(7))"
-                } else {
-                    $0.summary = "Repository pulled."
-                }
+                $0.lastSeenSHA = sha
+                $0.summary = "Pulled latest commit \(sha.prefix(7))"
                 $0.stageMessages = ["Repository pulled locally"]
             }
         } catch {
@@ -1457,8 +1470,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func check(repository: RepositoryConfiguration, force: Bool) async {
-        if !force && repository.releaseMode == .manual {
+    private func check(repository: RepositoryConfiguration, force: Bool, inspectOnly: Bool = false) async {
+        guard checkingRepositoryIDs.insert(repository.id).inserted else { return }
+        defer { checkingRepositoryIDs.remove(repository.id) }
+        if !inspectOnly && !force && repository.releaseMode == .manual {
             updateState(for: repository.id) {
                 $0.activity = .idle
                 $0.buildPhase = .idle
@@ -1468,7 +1483,7 @@ final class AppState: ObservableObject {
             return
         }
 
-        if repository.releaseMode == .automated && !repository.isEnabled {
+        if !inspectOnly && repository.releaseMode == .automated && !repository.isEnabled {
             updateState(for: repository.id) {
                 $0.activity = .idle
                 $0.buildPhase = .idle
@@ -1478,6 +1493,7 @@ final class AppState: ObservableObject {
             return
         }
 
+        if inspectOnly && (inFlightBuilds.contains(repository.id) || queuedBuilds[repository.id] != nil) { return }
         if inFlightBuilds.contains(repository.id) {
             updateState(for: repository.id) { state in
                 state.lastCheckDate = Date()
@@ -1499,10 +1515,11 @@ final class AppState: ObservableObject {
             $0.buildDetail = nil
             $0.summary = "Checking GitHub branch \(repository.branch)"
             $0.lastCheckDate = Date()
+            $0.lastActionWasDeveloperCheck = inspectOnly
         }
 
         do {
-            try validateReleaseDestination(repository)
+            if !inspectOnly { try validateReleaseDestination(repository) }
             let token = githubToken(for: repository)
             let snapshot = try await githubAPI.latestBranchSnapshot(
                 owner: repository.owner,
@@ -1510,6 +1527,15 @@ final class AppState: ObservableObject {
                 branch: repository.branch,
                 token: token
             )
+
+            if inspectOnly {
+                updateState(for: repository.id) {
+                    $0.activity = .idle
+                    $0.summary = "Checked GitHub: \(repository.branch) is at \(snapshot.sha.prefix(7))"
+                    $0.lastError = nil
+                }
+                return
+            }
 
             let currentState = repoStates[repository.id] ?? .initial(id: repository.id)
             updateState(for: repository.id) {
@@ -1615,6 +1641,14 @@ final class AppState: ObservableObject {
                 await self?.finishBuild(for: repository, snapshot: snapshot, result: result)
             }
         } catch {
+            if inspectOnly {
+                updateState(for: repository.id) {
+                    $0.activity = .failed
+                    $0.summary = "GitHub check failed: \(error.localizedDescription)"
+                    $0.lastError = error.localizedDescription
+                }
+                return
+            }
             handleFailure(
                 for: repository,
                 snapshot: nil,
@@ -1676,6 +1710,7 @@ final class AppState: ObservableObject {
                 logPath: outcome.logPath
             )
             appendBuildRecord(historyRecord)
+            recordPublishedVersion(outcome, repository: repository)
             updateState(for: repository.id) {
                 $0.activity = .succeeded
                 $0.lastBuiltSHA = outcome.builtSHA
@@ -2230,13 +2265,20 @@ final class AppState: ObservableObject {
             FileManager.default.fileExists(atPath: path) && URL(fileURLWithPath: path).pathExtension == "app"
                 ? Self.pngDataURL(from: NSWorkspace.shared.icon(forFile: path)) : nil
         }
-        let state = repoStates[repository.id]
-        let mode: DeveloperProjectServerStatus.Mode = repository.releaseMode == .manual
-            ? .manual : (repository.isEnabled ? .monitoring : .paused)
-        let serverStatus = DeveloperProjectServerStatus(
-            mode: mode, activity: state?.activity.rawValue, summary: state?.buildDetail ?? state?.summary,
-            lastCheck: state?.lastCheckDate, lastBuild: state?.lastSuccessDate, lastBuiltCommit: state?.lastBuiltSHA
-        )
+        let pushTargets = configuration.repositories.filter {
+            $0.owner.caseInsensitiveCompare(repository.owner) == .orderedSame &&
+                $0.repo.caseInsensitiveCompare(repository.repo) == .orderedSame
+        }.map { app in
+            let published = latestPublishedVersions[app.id]
+            let beta = latestPublishedBetaVersions[app.id]
+            return DeveloperPushTarget(name: app.name, branch: app.branch,
+                                       monitored: app.releaseMode == .automated && app.isEnabled,
+                                       scheme: app.xcode?.scheme, product: app.xcode?.appName, configuration: app.xcode?.configuration,
+                                       publishedVersion: published?.marketingVersion, publishedBuild: published?.buildVersion,
+                                       autoIncrementBuild: app.sparkle?.autoIncrementBuild ?? true,
+                                       skipsUnchangedBuild: app.githubOnlyReleases != true && (app.sparkle?.skipIfVersionIsNotNewer ?? true),
+                                       publishedBetaVersion: beta?.marketingVersion, publishedBetaBuild: beta?.buildVersion)
+        }
         return DeveloperProject(
             id: repository.id, name: repository.name, owner: repository.owner, repository: repository.repo,
             releaseBranch: repository.branch, testBranches: developerBranches(for: repository), canPublish: canPublish,
@@ -2245,7 +2287,19 @@ final class AppState: ObservableObject {
             setupNotice: developerSigningSetupNotice(repository),
             publishesSparkleFeed: repository.githubOnlyReleases != true,
             supportsPreviewBuilds: true, canRunWorkingCopy: canRunWorkingCopy, iconDataURL: iconDataURL,
-            serverStatus: serverStatus, xcodeScheme: repository.xcode?.scheme, xcodeProductName: repository.xcode?.appName
+            serverStatus: developerServerStatus(for: repository), xcodeScheme: repository.xcode?.scheme,
+            xcodeProductName: repository.xcode?.appName, supportsServerCheck: true, pushTargets: pushTargets
+        )
+    }
+
+    private func developerServerStatus(for repository: RepositoryConfiguration) -> DeveloperProjectServerStatus {
+        let state = repoStates[repository.id]
+        let mode: DeveloperProjectServerStatus.Mode = repository.releaseMode == .manual
+            ? .manual : (repository.isEnabled ? .monitoring : .paused)
+        return DeveloperProjectServerStatus(
+            mode: mode, activity: state?.activity.rawValue, summary: state?.buildDetail ?? state?.summary,
+            lastCheck: state?.lastCheckDate, lastBuild: state?.lastSuccessDate, lastBuiltCommit: state?.lastBuiltSHA,
+            buildPhase: state?.buildPhase.rawValue, lastActionWasCheck: state?.lastActionWasDeveloperCheck
         )
     }
 
@@ -2258,6 +2312,15 @@ final class AppState: ObservableObject {
         case let .project(_, canPublish, canImportArchive, canRunWorkingCopy):
             return .project(developerProject(repository, canPublish: canPublish, canImportArchive: canImportArchive,
                                              canRunWorkingCopy: canRunWorkingCopy))
+        case .status:
+            return .status(developerServerStatus(for: repository))
+        case .check:
+            guard !checkingRepositoryIDs.contains(repository.id), !inFlightBuilds.contains(repository.id),
+                  queuedBuilds[repository.id] == nil, activeDeveloperJob?.request.repositoryID != repository.id else {
+                throw DeveloperJobError("The build Mac is already working on this project.")
+            }
+            Task { await check(repository: repository, force: true, inspectOnly: true) }
+            return .status(developerServerStatus(for: repository))
         case let .submit(request):
             let sha = request.commit
             guard request.archiveName == nil, request.action != .workingCopy, sha.utf8.count == 40,
@@ -2458,6 +2521,7 @@ final class AppState: ObservableObject {
         developerJobs.update(job)
         developerJobs.prune(repositoryID: repository.id, keep: configuration.generatedDataRetentionCount)
         if let (snapshot, outcome) = release, !outcome.skippedPublish {
+            recordPublishedVersion(outcome, repository: repository)
             appendBuildRecord(BuildRecord(
                 id: job.id.uuidString, repositoryID: repository.id, repositoryName: repository.name,
                 version: outcome.version, sha: outcome.builtSHA, builtAt: Date(), releaseChannel: outcome.releaseChannel,
@@ -3078,22 +3142,40 @@ final class AppState: ObservableObject {
 
     private func refreshPublishedVersions() {
         let repositories = configuration.repositories
+        let previousStable = latestPublishedVersions
+        let previousBeta = latestPublishedBetaVersions
+        let refresh = UUID()
+        publishedVersionsRefresh = refresh
         Task.detached(priority: .utility) { [releasePlanner] in
-            var versions: [String: AppcastVersion] = [:]
-
+            var stable: [String: AppcastVersion] = [:]
+            var beta: [String: AppcastVersion] = [:]
             for repository in repositories {
-                guard let inspection = try? releasePlanner.inspectReleaseState(for: repository),
-                      let latest = inspection.latestAppcastItem else {
-                    continue
-                }
-                versions[repository.id] = latest
+                stable[repository.id] = try? releasePlanner.fetchLatestAppcastVersion(for: repository, channel: .stable)
+                beta[repository.id] = try? releasePlanner.fetchLatestAppcastVersion(for: repository, channel: .beta)
             }
-
-            let resolvedVersions = versions
-
+            let resolvedStable = stable
+            let resolvedBeta = beta
             await MainActor.run {
-                self.latestPublishedVersions = resolvedVersions
+                guard self.publishedVersionsRefresh == refresh else { return }
+                for repository in repositories where self.configuration.repositories.contains(repository) {
+                    let id = repository.id
+                    if self.latestPublishedVersions[id] == previousStable[id] {
+                        self.latestPublishedVersions[id] = resolvedStable[id] ?? previousStable[id]
+                    }
+                    if self.latestPublishedBetaVersions[id] == previousBeta[id] {
+                        self.latestPublishedBetaVersions[id] = resolvedBeta[id] ?? previousBeta[id]
+                    }
+                }
             }
+        }
+    }
+
+    private func recordPublishedVersion(_ outcome: PipelineOutcome, repository: RepositoryConfiguration) {
+        guard repository.githubOnlyReleases != true, let build = outcome.publishedBuildVersion else { return }
+        let version = AppcastVersion(marketingVersion: outcome.version, buildVersion: build)
+        switch outcome.releaseChannel {
+        case .stable: latestPublishedVersions[repository.id] = version
+        case .beta: latestPublishedBetaVersions[repository.id] = version
         }
     }
 

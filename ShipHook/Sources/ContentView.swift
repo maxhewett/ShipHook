@@ -8,6 +8,7 @@ struct ContentView: View {
     @StateObject private var repositoryIconCache = RepositoryIconCache()
     @State private var selectedRepositoryID: String?
     @State private var showingAddRepositoryWizard = false
+    @State private var siblingAppSource: RepositoryConfiguration?
     @State private var repositoryPendingDeletion: RepositoryConfiguration?
 
     var body: some View {
@@ -51,7 +52,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showingAddRepositoryWizard) {
-            AddRepositoryWizard { repositories in
+            AddRepositoryWizard(siblingSource: siblingAppSource) { repositories in
                 for repository in repositories {
                     selectedRepositoryID = appState.addRepository(repository)
                 }
@@ -113,13 +114,15 @@ struct ContentView: View {
             }
 
             Button {
+                siblingAppSource = nil
                 showingAddRepositoryWizard = true
             } label: {
-                Label("Add Repository", systemImage: "plus")
+                Label("Add Repository or App", systemImage: "plus")
                     .labelStyle(.titleAndIcon)
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(GlassActionButtonStyle())
+            .help("Inspect a checkout and select one or more app schemes")
         }
         .padding(18)
         #if DEBUG && SHIPHOOK_MEDIA
@@ -297,6 +300,15 @@ struct ContentView: View {
             .shadow(color: isSelected ? .black.opacity(0.12) : .clear, radius: 16, x: 0, y: 8)
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button("Add App from This Checkout…", systemImage: "plus.app") { addSiblingApp(of: repo) }
+                .disabled(repo.localCheckoutPath.isEmpty)
+        }
+    }
+
+    private func addSiblingApp(of repository: RepositoryConfiguration) {
+        siblingAppSource = repository
+        showingAddRepositoryWizard = true
     }
 
     private func stickyHeader(for repository: Binding<RepositoryConfiguration>) -> some View {
@@ -321,6 +333,10 @@ struct ContentView: View {
                 ) {
                     appState.triggerManualPoll(for: value.id)
                 }
+                headerIconButton(systemImage: "plus.app", accessibilityLabel: "Add App from This Checkout") {
+                    addSiblingApp(of: value)
+                }
+                .disabled(value.localCheckoutPath.isEmpty)
 
                 if value.releaseMode == .automated {
                     headerIconButton(
@@ -522,6 +538,7 @@ private struct AddRepositoryWizard: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
 
+    let siblingSource: RepositoryConfiguration?
     let onCreate: ([RepositoryConfiguration]) -> Void
 
     @State private var localCheckoutPath = ""
@@ -550,7 +567,7 @@ private struct AddRepositoryWizard: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Text("Add Repository")
+                    Text(siblingSource == nil ? "Add Repository or App" : "Add App from This Checkout")
                         .font(.largeTitle.bold())
 
                     instructionPanel
@@ -578,6 +595,16 @@ private struct AddRepositoryWizard: View {
                     .disabled(isInspecting || inspection == nil || selectedSchemes.isEmpty)
                 }
             }
+        }
+        .task {
+            guard let siblingSource, localCheckoutPath.isEmpty else { return }
+            localCheckoutPath = siblingSource.localCheckoutPath
+            fallbackOwner = siblingSource.owner
+            fallbackRepo = siblingSource.repo
+            fallbackBranch = siblingSource.branch
+            if siblingSource.githubOnlyReleases != true { feedBranch = siblingSource.publishingBranch }
+            if let signing = siblingSource.signing { signingConfigurationBinding.wrappedValue = signing }
+            inspectCheckout()
         }
     }
 
@@ -699,11 +726,14 @@ private struct AddRepositoryWizard: View {
                     if let product = inspection.appProductsByScheme?[scheme], product != scheme {
                         Text("\(product).app").foregroundStyle(.secondary)
                     }
+                    if configuredApp(for: scheme, inspection: inspection) != nil {
+                        Text("Already configured on this branch").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 if selectedSchemes.contains(scheme) {
                     HStack(alignment: .top) {
                         labeledField("Source Branch for \(scheme)", text: Binding(
-                            get: { sourceBranches[scheme] ?? inspection.branch ?? fallbackBranch },
+                            get: { sourceBranch(for: scheme, inspection: inspection) },
                             set: { sourceBranches[scheme] = $0 }
                         ))
                         labeledField("Bundle ID Override (optional)", text: Binding(
@@ -732,18 +762,26 @@ private struct AddRepositoryWizard: View {
                 .font(.title3.bold())
 
             labeledField("Appcast Publishing Branch (optional)", text: $feedBranch)
-            Text("Leave this blank to publish on each app’s source branch. Set it to the GitHub Pages branch when source branches differ.")
+            Text("Use the branch that serves the /docs folder on GitHub Pages. If left blank, ShipHook uses the existing app’s publishing branch, or the source branch for a new repository.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            if selectedSchemes.count > 1, let configurations = try? proposedRepositories() {
+            if let configurations = try? proposedRepositories(), !configurations.isEmpty {
                 ForEach(configurations, id: \.releaseTagPrefix) { app in
-                    summaryRow(app.name, value: app.sparkle?.appcastURL ?? app.feedDirectory)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(app.name).font(.headline)
+                        if app.releaseMode == .manual {
+                            Label("Manual Releases", systemImage: "hand.raised").font(.caption).foregroundStyle(.secondary)
+                        }
+                        summaryRow("GitHub Release Tag", value: app.releaseTagPrefix + "<version>")
+                        summaryRow("GitHub Pages Source", value: "\(app.publishingBranch) / \(app.feedDirectory)/appcast.xml")
+                        if configurations.count > 1, let feedURL = app.sparkle?.appcastURL {
+                            summaryRow("Sparkle Feed", value: feedURL)
+                        }
+                    }
                 }
-                Text("Each app has its own stable and beta feed and GitHub release tags.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if selectedSchemes.count == 1 {
+            }
+            if selectedSchemes.count == 1 {
                 labeledField("Appcast URL", text: $appcastURL)
             }
             Toggle("Auto-increment build number when needed", isOn: $autoIncrementBuild)
@@ -781,14 +819,17 @@ private struct AddRepositoryWizard: View {
             do {
                 let result = try await appState.inspectCheckoutInBackground(localCheckoutPath: checkout)
                 inspection = result
-                selectedSchemes = Set((result.suggestedScheme ?? result.schemes.first).map { [$0] } ?? [])
                 sourceBranches = [:]
                 bundleIDs = [:]
                 if fallbackOwner.isEmpty { fallbackOwner = result.owner ?? "" }
                 if fallbackRepo.isEmpty { fallbackRepo = result.repo ?? "" }
+                let available = result.schemes.filter { configuredApp(for: $0, inspection: result) == nil }
+                let defaultScheme = result.suggestedScheme.flatMap { available.contains($0) ? $0 : nil } ?? available.first
+                selectedSchemes = Set(defaultScheme.map { [$0] } ?? [])
                 refreshReleasePreview()
-                applyRecommendedSigningIdentityIfNeeded()
-                statusMessage = "Select the app schemes to build from this checkout."
+                if siblingSource?.signing == nil { applyRecommendedSigningIdentityIfNeeded() }
+                statusMessage = available.isEmpty ? "All detected app schemes are already configured on this branch."
+                    : "Select the app schemes to build from this checkout."
             } catch {
                 inspection = nil
                 selectedSchemes = []
@@ -846,7 +887,7 @@ private struct AddRepositoryWizard: View {
                 fallbackBranch: fallbackBranch,
                 selectedScheme: scheme,
                 inspection: inspection,
-                sourceBranch: sourceBranches[scheme],
+                sourceBranch: sourceBranch(for: scheme, inspection: inspection),
                 feedBranch: feedBranch,
                 useReleaseNamespace: selectedSchemes.count > 1,
                 alsoAdding: repositories
@@ -854,6 +895,16 @@ private struct AddRepositoryWizard: View {
             repositories.append(repository)
         }
         return repositories
+    }
+
+    private func configuredApp(for scheme: String, inspection: ProjectInspectionResult) -> RepositoryConfiguration? {
+        appState.configuredApp(scheme: scheme, owner: inspection.owner ?? fallbackOwner, repo: inspection.repo ?? fallbackRepo,
+                               branch: sourceBranch(for: scheme, inspection: inspection))
+    }
+
+    private func sourceBranch(for scheme: String, inspection: ProjectInspectionResult) -> String {
+        sourceBranches[scheme] ?? siblingSource?.branch
+            ?? inspection.branch.flatMap { $0 == "HEAD" || $0.isEmpty ? nil : $0 } ?? fallbackBranch
     }
 
     private func addRepository() {
@@ -875,8 +926,17 @@ private struct AddRepositoryWizard: View {
                 }
                 repositories[index].sparkle?.autoIncrementBuild = autoIncrementBuild
                 repositories[index].signing = signing
+                if let siblingSource {
+                    let sparkleKeys = ["SPARKLE_GENERATE_APPCAST", "SPARKLE_PRIVATE_KEY_PATH", "SPARKLE_KEYCHAIN_ACCOUNT"]
+                    repositories[index].environment = siblingSource.environment.filter { sparkleKeys.contains($0.key) }
+                    repositories[index].githubTokenEnvVar = siblingSource.githubTokenEnvVar
+                }
             }
             for repository in repositories {
+                if appState.configuredApp(scheme: repository.xcode?.scheme ?? "", owner: repository.owner,
+                                          repo: repository.repo, branch: repository.branch) != nil {
+                    throw DeveloperJobError("“\(repository.name)” is already configured on \(repository.branch).")
+                }
                 try appState.validateReleaseDestination(repository, alsoAdding: repositories)
             }
             onCreate(repositories)

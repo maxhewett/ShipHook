@@ -30,6 +30,7 @@ Optional:
 Notes:
   - Sparkle's generate_appcast must be available, or SPARKLE_GENERATE_APPCAST must be set.
   - If generate_appcast requires an explicit key file, set SPARKLE_PRIVATE_KEY_PATH.
+  - Set SPARKLE_KEYCHAIN_ACCOUNT to select a named Sparkle key in Keychain.
 EOF
 }
 
@@ -277,11 +278,15 @@ mkdir -p "$APPCAST_DIR" "$RELEASES_DIR"
 
 make_archive_if_needed() {
   local input_path="$1"
+  local asset_app_name="$APP_NAME"
+  if [[ -n "$RELEASE_NAMESPACE" ]]; then
+    asset_app_name="${asset_app_name// /-}"
+  fi
   local suffix=""
   if [[ "$CHANNEL" == "beta" ]]; then
     suffix="-beta"
   fi
-  local output_path="$RELEASES_DIR/${APP_NAME}-${VERSION}${suffix}.zip"
+  local output_path="$RELEASES_DIR/${asset_app_name}-${VERSION}${suffix}.zip"
 
   if [[ -d "$input_path" && "$input_path" == *.app ]]; then
     echo "Packaging exported app into $(basename "$output_path")..." >&2
@@ -301,7 +306,7 @@ make_archive_if_needed() {
 
 ARCHIVE_PATH="$(make_archive_if_needed "$ARTIFACT")"
 ASSET_NAME="$(basename "$ARCHIVE_PATH")"
-DOWNLOAD_URL="${DOWNLOAD_URL_BASE}/${ASSET_NAME}"
+DOWNLOAD_URL="${DOWNLOAD_URL_BASE}/$(python3 -c 'from urllib.parse import quote; import sys; print(quote(sys.argv[1], safe=""))' "$ASSET_NAME")"
 
 if [[ ! -s "$ARCHIVE_PATH" ]]; then
   echo "Release archive is empty and cannot be uploaded: $ARCHIVE_PATH" >&2
@@ -329,6 +334,15 @@ if [[ "$ARCHIVE_PATH" == *.zip ]]; then
   if ! [[ "$BUNDLE_VERSION" =~ ^[0-9]+([.][0-9]+)*$ ]]; then
     echo "CFBundleVersion must be numeric for Sparkle updates. Found: $BUNDLE_VERSION" >&2
     exit 1
+  fi
+
+  if [[ -n "$RELEASE_NAMESPACE" && -n "${SHIPHOOK_STABLE_APPCAST_URL:-}" && "$UPLOAD_ONLY" -eq 0 && "$SKIP_SPARKLE" -eq 0 ]]; then
+    APP_FEED_URL="$(unzip -p "$ARCHIVE_PATH" "$APP_INFO_PLIST_PATH" | plutil -extract SUFeedURL raw -o - - 2>/dev/null || true)"
+    APP_SPARKLE_KEY="$(unzip -p "$ARCHIVE_PATH" "$APP_INFO_PLIST_PATH" | plutil -extract SUPublicEDKey raw -o - - 2>/dev/null || true)"
+    if [[ "$APP_FEED_URL" != "$SHIPHOOK_STABLE_APPCAST_URL" || -z "$APP_SPARKLE_KEY" ]]; then
+      echo "The archived app needs SUFeedURL=$SHIPHOOK_STABLE_APPCAST_URL and a SUPublicEDKey before publishing this target." >&2
+      exit 1
+    fi
   fi
 fi
 
@@ -578,6 +592,8 @@ if [[ "$UPLOAD_ONLY" -eq 0 && "$SKIP_SPARKLE" -eq 0 ]]; then
     if grep -q -- '--ed-key-file' <<<"$HELP_TEXT"; then
       CMD+=("--ed-key-file" "$SPARKLE_PRIVATE_KEY_PATH")
     fi
+  elif [[ -n "${SPARKLE_KEYCHAIN_ACCOUNT:-}" ]]; then
+    CMD+=("--account" "$SPARKLE_KEYCHAIN_ACCOUNT")
   fi
 
   if [[ "${SHIPHOOK_SPARKLE_DELTA_UPDATES:-0}" == "1" ]]; then
@@ -597,8 +613,41 @@ if [[ "$UPLOAD_ONLY" -eq 0 && "$SKIP_SPARKLE" -eq 0 ]]; then
     exit 1
   fi
 
-  cp "$GENERATED_APPCAST" "$APPCAST_PATH"
-  perl -0pi -e 's#url="[^"]*'"$ASSET_NAME"'\"#url="'"$DOWNLOAD_URL"'"#g' "$APPCAST_PATH"
+  python3 - "$GENERATED_APPCAST" "$APPCAST_PATH" "$ASSET_NAME" "$DOWNLOAD_URL" "${RELEASE_NAMESPACE:+${SHIPHOOK_STABLE_APPCAST_URL:-}}" <<'PYTHON_APPCAST'
+import base64
+import binascii
+import html
+from pathlib import Path, PurePosixPath
+import re
+import sys
+from urllib.parse import unquote, urlsplit
+from xml.etree import ElementTree
+
+source, destination, asset, download, expected_feed = sys.argv[1:]
+signature_key = "{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature"
+
+def is_asset(url):
+    return PurePosixPath(unquote(urlsplit(url).path)).name == asset
+
+if expected_feed:
+    for enclosure in ElementTree.parse(source).iter("enclosure"):
+        if not is_asset(enclosure.get("url", "")):
+            continue
+        try:
+            signature = base64.b64decode(enclosure.get(signature_key, ""), validate=True)
+        except binascii.Error:
+            continue
+        if len(signature) == 64:
+            break
+    else:
+        sys.exit("Sparkle did not sign the target archive. Check that the build Mac's Sparkle key matches SUPublicEDKey.")
+
+def replace_asset(match):
+    return f'url="{html.escape(download, quote=True)}"' if is_asset(html.unescape(match[1])) else match[0]
+
+xml = Path(source).read_text(encoding="utf-8")
+Path(destination).write_text(re.sub(r'\burl="([^"]*)"', replace_asset, xml), encoding="utf-8")
+PYTHON_APPCAST
 
   if [[ -n "$RELEASE_NOTES_URL" ]]; then
     perl -0pi -e 's#sparkle:releaseNotesLink="[^"]*"#sparkle:releaseNotesLink="'"$RELEASE_NOTES_URL"'"#g' "$APPCAST_PATH"
@@ -668,6 +717,8 @@ publish_release_if_possible() {
     echo "Creating GitHub Release ${TAG}..."
     if [[ "$CHANNEL" == "beta" ]]; then
       release_args+=(--prerelease)
+    elif [[ -n "$RELEASE_NAMESPACE" ]]; then
+      release_args+=(--latest=false)
     fi
     "$gh_bin" "${release_args[@]}"
   fi

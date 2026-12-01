@@ -9,6 +9,7 @@ struct PipelineOutcome {
     var skippedPublish: Bool
     var summary: String
     var releaseChannel: ReleaseChannel
+    var publishedBuildVersion: String? = nil
 }
 
 private struct ReleaseNotesSource {
@@ -178,6 +179,7 @@ struct PipelineRunner {
             "SHIPHOOK_RELEASE_NOTES_PATH": releaseNotesPath,
             "SHIPHOOK_BUNDLED_PUBLISH_SCRIPT": bundledPublishScript,
             "SHIPHOOK_APPCAST_URL": releasePlan?.appcastURL ?? "",
+            "SHIPHOOK_STABLE_APPCAST_URL": releasePlanner.resolvedAppcastURL(for: repository, channel: .stable) ?? "",
             "SHIPHOOK_SPARKLE_DELTA_UPDATES": repository.sparkle?.deltaUpdatesEnabled == true ? "1" : "0",
         ]) { _, rhs in rhs }
         if pinnedChannel != nil || repository.releaseNamespace != nil || repository.feedBranch != nil {
@@ -230,7 +232,8 @@ struct PipelineRunner {
                     logPath: logPath,
                     skippedPublish: false,
                     summary: summary,
-                    releaseChannel: releaseChannel
+                    releaseChannel: releaseChannel,
+                    publishedBuildVersion: buildVersion.isEmpty ? nil : buildVersion
                 )
             }
 
@@ -370,7 +373,8 @@ struct PipelineRunner {
             logPath: logPath,
             skippedPublish: false,
             summary: "Published \(version) from \(effectiveSnapshot.sha.prefix(7))",
-            releaseChannel: releaseChannel
+            releaseChannel: releaseChannel,
+            publishedBuildVersion: buildVersion.isEmpty ? nil : buildVersion
         )
     }
 
@@ -703,44 +707,78 @@ struct PipelineRunner {
         }
     }
 
-    private func syncRepository(
+    func syncRepository(
         _ repository: RepositoryConfiguration,
         checkoutPath: String,
-        sha: String,
+        sha: String? = nil,
         environment: [String: String],
-        onStageChange: ((PipelineStage) -> Void)?,
-        onOutput: ((String) -> Void)?
+        onStageChange: ((PipelineStage) -> Void)? = nil,
+        onOutput: ((String) -> Void)? = nil
     ) throws -> String {
-        try cleanShipHookVersionMutationIfNeeded(repository, checkoutPath: checkoutPath, onOutput: onOutput)
-
-        let commands = [
-            ("Fetching origin/\(repository.branch)", ["fetch", "origin", repository.branch, "--tags"]),
-            ("Checking out branch \(repository.branch)", ["checkout", repository.branch]),
-            ("Fast-forwarding branch \(repository.branch)", ["pull", "--ff-only", "origin", repository.branch]),
-            ("Verifying local HEAD", ["rev-parse", "HEAD"]),
-        ]
-
-        try commands.forEach { item in
-            onStageChange?(.syncing(item.0))
-            _ = try processRunner.run("git", arguments: item.1, currentDirectory: checkoutPath, environment: environment, onOutput: onOutput)
+        func git(_ arguments: [String], log: Bool = false) throws -> String {
+            try processRunner.run("git", arguments: arguments, currentDirectory: checkoutPath,
+                                  environment: environment, onOutput: log ? onOutput : nil)
+                .output.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        let currentHead = try processRunner
-            .run("git", arguments: ["rev-parse", "HEAD"], currentDirectory: checkoutPath)
-            .output
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let localBranch = "refs/heads/\(repository.branch)"
+        let remoteBranch = "refs/remotes/origin/\(repository.branch)"
+        let previousTip = try? git(["rev-parse", "--verify", remoteBranch])
+        let previousHistory = (try? git(["reflog", "show", "-n", "12", "--format=%H", remoteBranch]))?
+            .split(separator: "\n").map(String.init) ?? []
+        // A clone can have no initial reflog entry. The oldest entry’s previous
+        // value still records the original tip when the first fetch is forced.
+        let oldestTip = previousHistory.isEmpty ? nil
+            : try? git(["rev-parse", "--verify", "\(remoteBranch)@{\(previousHistory.count)}"])
 
-        var sourceHead = currentHead
-        while true {
-            let message = try processRunner.run("git", arguments: ["show", "-s", "--format=%B", sourceHead], currentDirectory: checkoutPath).output
-            guard ShipHookFeedCommit.isManaged(message),
-                  let parent = try? processRunner.run("git", arguments: ["rev-parse", "--verify", "\(sourceHead)^1"], currentDirectory: checkoutPath).output.trimmingCharacters(in: .whitespacesAndNewlines) else {
-                break
+        onStageChange?(.syncing("Fetching origin/\(repository.branch)"))
+        _ = try git(["fetch", "--no-tags", "origin", "+\(localBranch):\(remoteBranch)"], log: true)
+        let remoteHead = try git(["rev-parse", "--verify", remoteBranch])
+        do {
+            _ = try git(["fetch", "--no-tags", "origin", "refs/tags/*:refs/tags/*"], log: true)
+        } catch {
+            onOutput?("Could not refresh every local tag. Existing tags were preserved.\n")
+        }
+        let localHead = try? git(["rev-parse", "--verify", localBranch])
+
+        if let localHead {
+            if (try? git(["merge-base", "--is-ancestor", localHead, remoteHead])) == nil {
+                let priorTips = [previousTip, oldestTip].compactMap { $0 } + previousHistory
+                guard priorTips.contains(where: { tip in
+                    (try? git(["merge-base", "--is-ancestor", localHead, tip])) != nil
+                }) else {
+                    throw DeveloperJobError("The build checkout contains local commits outside the known history of origin/\(repository.branch). Review the local branch before syncing.")
+                }
+                guard try git(["status", "--porcelain", "--untracked-files=no"]).isEmpty else {
+                    throw DeveloperJobError("Origin history was rewritten. Stash or back up the local checkout changes before retrying.")
+                }
+                let backup = "shiphook-backup/\(repository.branch)/\(localHead.prefix(8))-\(UUID().uuidString.prefix(8).lowercased())"
+                onStageChange?(.syncing("Recovering rewritten origin history"))
+                _ = try git(["branch", "--", backup, localHead], log: true)
+                onOutput?("Saved the previous branch as \(backup).\n")
+                _ = try git(["switch", "--no-overwrite-ignore", "-C", repository.branch, "--", remoteHead], log: true)
+            } else {
+                onStageChange?(.syncing("Fast-forwarding \(repository.branch)"))
+                _ = try git(["switch", "--no-overwrite-ignore", "--", repository.branch], log: true)
+                _ = try git(["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", remoteHead], log: true)
             }
+        } else {
+            onStageChange?(.syncing("Creating local branch \(repository.branch)"))
+            _ = try git(["switch", "--no-overwrite-ignore", "--no-track", "-c", repository.branch, "--", remoteHead], log: true)
+        }
+        guard try git(["rev-parse", "HEAD"]) == remoteHead else {
+            throw DeveloperJobError("The checkout moved while syncing. Try again.")
+        }
+
+        var sourceHead = remoteHead
+        while true {
+            let message = try git(["show", "-s", "--format=%B", sourceHead])
+            guard ShipHookFeedCommit.isManaged(message),
+                  let parent = try? git(["rev-parse", "--verify", "\(sourceHead)^1"]) else { break }
             sourceHead = parent
         }
-        if sourceHead != sha {
-            onOutput?("Branch advanced during sync from \(String(sha.prefix(7))) to \(String(sourceHead.prefix(7))); using the synchronized source commit.\n")
+        if let sha, sourceHead != sha {
+            onOutput?("Branch advanced during sync from \(sha.prefix(7)) to \(sourceHead.prefix(7)); using the synchronized source commit.\n")
         }
         return sourceHead
     }
@@ -848,131 +886,6 @@ struct PipelineRunner {
         let archiveResult = try xcodeTools.run(.xcodebuild, arguments: arguments, currentDirectory: workingDirectory, environment: environment, onOutput: onOutput)
         if let bundleIdentifier { try BundleIdentifierOverride.verify(bundleIdentifier, at: artifactPath) }
         return (artifactPath, archiveResult.output)
-    }
-
-    private func cleanShipHookVersionMutationIfNeeded(
-        _ repository: RepositoryConfiguration,
-        checkoutPath: String,
-        onOutput: ((String) -> Void)?
-    ) throws {
-        try cleanShipHookGeneratedDocsIfNeeded(checkoutPath: checkoutPath, onOutput: onOutput)
-
-        guard repository.buildMode == .xcodeArchive, let xcode = repository.xcode else {
-            return
-        }
-
-        let statusOutput = try processRunner
-            .run("git", arguments: ["status", "--porcelain"], currentDirectory: checkoutPath)
-            .output
-
-        let changedPaths = statusOutput
-            .split(separator: "\n")
-            .compactMap { line -> String? in
-                guard line.count >= 4 else { return nil }
-                return String(line.dropFirst(3))
-            }
-
-        guard changedPaths.count == 1,
-              let changedPath = changedPaths.first,
-              let projectPath = xcode.projectPath?.expandingTildeInPath else {
-            return
-        }
-
-        let pbxprojPath = "\(projectPath)/project.pbxproj"
-        let relativePBXProjPath = makeRelativePath(pbxprojPath, from: checkoutPath)
-        guard changedPath == relativePBXProjPath else {
-            return
-        }
-
-        let diffOutput = try processRunner
-            .run("git", arguments: ["diff", "--", pbxprojPath], currentDirectory: checkoutPath)
-            .output
-
-        let onlyVersionSettingsChanged = diffOutput
-            .split(separator: "\n")
-            .allSatisfy { line in
-                let text = String(line)
-                guard text.hasPrefix("+") || text.hasPrefix("-") else {
-                    return true
-                }
-                if text.hasPrefix("+++") || text.hasPrefix("---") {
-                    return true
-                }
-                return text.contains("MARKETING_VERSION = ") || text.contains("CURRENT_PROJECT_VERSION = ")
-            }
-
-        guard onlyVersionSettingsChanged else {
-            return
-        }
-
-        onOutput?("Restoring ShipHook-managed version bump before syncing repository.\n")
-        _ = try processRunner.run(
-            "git",
-            arguments: ["restore", pbxprojPath],
-            currentDirectory: checkoutPath,
-            onOutput: onOutput
-        )
-    }
-
-    private func cleanShipHookGeneratedDocsIfNeeded(
-        checkoutPath: String,
-        onOutput: ((String) -> Void)?
-    ) throws {
-        let statusOutput = try processRunner
-            .run("git", arguments: ["status", "--porcelain", "-z", "--untracked-files=all"], currentDirectory: checkoutPath)
-            .output
-
-        var trackedPathsToRestore: [String] = []
-        var untrackedPathsToRemove: [String] = []
-
-        var records = statusOutput.split(separator: "\0").makeIterator()
-        while let record = records.next() {
-            guard record.count >= 4 else { continue }
-            let status = record.prefix(2)
-            if status.contains("R") || status.contains("C") {
-                _ = records.next()
-                continue
-            }
-            let path = String(record.dropFirst(3))
-
-            guard isShipHookGeneratedDocsPath(path) else {
-                continue
-            }
-
-            if status == "??" {
-                untrackedPathsToRemove.append(path)
-            } else {
-                trackedPathsToRestore.append(path)
-            }
-        }
-
-        if !trackedPathsToRestore.isEmpty {
-            onOutput?("Restoring ShipHook-managed appcast documentation before syncing repository.\n")
-            _ = try processRunner.run(
-                "git",
-                arguments: ["restore", "--"] + trackedPathsToRestore,
-                currentDirectory: checkoutPath,
-                onOutput: onOutput
-            )
-        }
-
-        for path in untrackedPathsToRemove {
-            let absolutePath = "\(checkoutPath)/\(path)"
-            guard FileManager.default.fileExists(atPath: absolutePath) else {
-                continue
-            }
-            onOutput?("Removing generated ShipHook file \(path) before syncing repository.\n")
-            try FileManager.default.removeItem(atPath: absolutePath)
-        }
-    }
-
-    private func isShipHookGeneratedDocsPath(_ relativePath: String) -> Bool {
-        let path = relativePath.split(separator: "/")
-        let feedPath = path.starts(with: ["docs", "apps"]) && path.count > 3
-            ? path.dropFirst(3) : path.dropFirst()
-        guard path.first == "docs" else { return false }
-        let channelPath = feedPath.first == "beta" ? feedPath.dropFirst() : feedPath
-        return channelPath.elementsEqual(["appcast.xml"]) || channelPath.first == "release-notes"
     }
 
     private func resolvedReleaseNotesSource(
@@ -1204,19 +1117,6 @@ struct PipelineRunner {
             .replacingOccurrences(of: "--", with: "-")
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         return sanitized.isEmpty ? "release" : sanitized
-    }
-
-    private func makeRelativePath(_ path: String, from root: String) -> String {
-        let rootURL = URL(fileURLWithPath: root, isDirectory: true)
-        let pathURL = URL(fileURLWithPath: path)
-        let rootComponents = rootURL.standardizedFileURL.pathComponents
-        let pathComponents = pathURL.standardizedFileURL.pathComponents
-
-        guard pathComponents.starts(with: rootComponents) else {
-            return pathURL.path
-        }
-
-        return pathComponents.dropFirst(rootComponents.count).joined(separator: "/")
     }
 
     private func postDiscordWebhookIfNeeded(
@@ -1886,6 +1786,7 @@ struct PipelineRunner {
         let appName = inferredAppName(for: repository)
         let suffix = releaseChannel == .beta ? "-beta" : ""
         let expectedZip = "\(appName)-\(version)\(suffix).zip"
+        let publishedZip = repository.releaseNamespace == nil ? expectedZip : expectedZip.replacingOccurrences(of: " ", with: "-")
 
         let fm = FileManager.default
         let candidateDirectories = [
@@ -1893,9 +1794,11 @@ struct PipelineRunner {
             "\(workingDirectory)/\(repository.artifactDirectory)",
         ]
         for directory in candidateDirectories {
-            let path = "\(directory.expandingTildeInPath)/\(expectedZip)"
-            if fm.fileExists(atPath: path) {
-                return path
+            for name in Set([publishedZip, expectedZip]) {
+                let path = "\(directory.expandingTildeInPath)/\(name)"
+                if fm.fileExists(atPath: path) {
+                    return path
+                }
             }
         }
 

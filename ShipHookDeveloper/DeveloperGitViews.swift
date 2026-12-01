@@ -159,8 +159,17 @@ struct DeveloperWorkingCopyView: View {
 
     @ViewBuilder
     private func conflictActions(_ change: DeveloperChange) -> some View {
-        Button("Use Ours…") { perform(.conflict(change, ours: true)) }.disabled(busy)
-        Button("Use Theirs…") { perform(.conflict(change, ours: false)) }.disabled(busy)
+        let rebase = checkout.operation == .rebase
+        Button(rebase ? "Use Upstream Version…" : "Use Current Version…") { perform(.conflict(change, ours: true)) }.disabled(busy)
+        Button(rebase ? "Use Replayed Version…" : "Use Incoming Version…") { perform(.conflict(change, ours: false)) }.disabled(busy)
+        if FileManager.default.fileExists(atPath: checkout.path.appendingPathComponent(change.path).path) {
+            Button("Open in TextEdit") {
+                guard let editor = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else { return }
+                NSWorkspace.shared.open([checkout.path.appendingPathComponent(change.path)], withApplicationAt: editor,
+                                        configuration: .init(), completionHandler: nil)
+            }
+            .disabled(busy)
+        }
     }
 
     private var commitComposer: some View {
@@ -372,7 +381,7 @@ private struct DeveloperPathList<Item, Row: View>: View {
 }
 
 enum DeveloperCommitAction {
-    case branch, tag, checkout, cherryPick, revert
+    case branch, tag, checkout, cherryPick, revert, editMessage
 }
 
 struct DeveloperHistoryView: View {
@@ -405,6 +414,25 @@ struct DeveloperHistoryView: View {
     @State private var hasOlder = false
     @State private var filter = ""
     @State private var tab: InspectorTab = .overview
+    @State private var avatars: [String: URL] = [:]
+
+    private var avatarRevision: String? {
+        switch ref {
+        case .outgoing, .stash: nil
+        case .head, .file: checkout.trackingHead
+        case let .local(branch): checkout.remoteBranches.contains(branch) ? "refs/heads/\(branch)" : nil
+        case let .remote(branch): "refs/heads/\(branch)"
+        case let .tag(tag): "refs/tags/\(tag)"
+        case .remoteReference: nil
+        }
+    }
+
+    private var avatarLookup: String? {
+        guard !loading, !isStash, ref != .outgoing, let selected,
+              selected.noReplyAvatar == nil, avatars[selected.id] == nil,
+              !checkout.unpushed.contains(selected.id) else { return nil }
+        return selected.id
+    }
 
     private var visible: [DeveloperHistoryCommit] {
         guard !filter.isEmpty else { return commits }
@@ -449,12 +477,13 @@ struct DeveloperHistoryView: View {
             } else if loading && commits.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if visible.isEmpty {
-                ContentUnavailableView("No Matching Commits", systemImage: "magnifyingglass")
+                ContentUnavailableView(ref == .outgoing && filter.isEmpty ? "No Commits Waiting to Push" : "No Matching Commits",
+                                       systemImage: ref == .outgoing ? "arrow.up.to.line" : "magnifyingglass")
             } else {
                 VSplitView {
                     GeometryReader { geometry in
                         DeveloperHistoryTable(commits: visible, graph: showsGraph ? graph : DeveloperCommitGraph(commits: []),
-                                              width: geometry.size.width, selection: $selectedID)
+                                              width: geometry.size.width, avatars: avatars, selection: $selectedID)
                     }
                     .frame(minHeight: min(137, historyHeight), idealHeight: historyHeight,
                            maxHeight: visible.count <= 7 ? historyHeight : .infinity)
@@ -463,6 +492,25 @@ struct DeveloperHistoryView: View {
             }
         }
         .task(id: HistoryRequest(revision: revision, ref: ref, limit: limit)) { await loadHistory() }
+        .task(id: avatarRevision) {
+            avatars = [:]
+            guard let sha = avatarRevision else { return }
+            let slug = checkout.slug
+            let path = checkout.path
+            let result = await Task.detached(priority: .utility) {
+                DeveloperGit.authorAvatars(slug: slug, sha: sha, at: path)
+            }.value
+            if !Task.isCancelled { avatars.merge(result) { _, latest in latest } }
+        }
+        .task(id: avatarLookup) {
+            guard let sha = avatarLookup else { return }
+            let slug = checkout.slug
+            let path = checkout.path
+            let result = await Task.detached(priority: .utility) {
+                DeveloperGit.authorAvatar(slug: slug, sha: sha, at: path)
+            }.value
+            if !Task.isCancelled, let result { avatars[sha] = result }
+        }
         .onChange(of: filter) { _, _ in
             if selected == nil { selectedID = visible.first?.id }
         }
@@ -470,7 +518,7 @@ struct DeveloperHistoryView: View {
 
     private var branchToCheckOut: (name: String, track: Bool)? {
         switch ref {
-        case .head, .remoteReference, .tag, .stash, .file: nil
+        case .head, .outgoing, .remoteReference, .tag, .stash, .file: nil
         case let .local(name): name == checkout.branch ? nil : (name, false)
         case let .remote(name): name == checkout.branch ? nil : (name, !checkout.localBranches.contains(name))
         }
@@ -486,6 +534,10 @@ struct DeveloperHistoryView: View {
                     }
                     .labelsHidden().pickerStyle(.segmented).frame(maxWidth: 258)
                     Spacer(minLength: 4)
+                    if selected.id == checkout.head, checkout.unpushed.contains(selected.id), !checkout.branch.isEmpty {
+                        Button("Edit Message…", systemImage: "pencil") { perform(.editMessage, selected) }
+                            .disabled(busy || checkout.operation != nil)
+                    }
                     if matchesProject, checkout.commits.contains(where: { $0.id == selected.id }) {
                         Button("Build…", systemImage: "shippingbox") { build(selected) }
                             .help("Build This Commit").disabled(busy)
@@ -503,7 +555,7 @@ struct DeveloperHistoryView: View {
                 Divider()
                 switch tab {
                 case .overview:
-                    DeveloperCommitOverview(commit: selected, checkout: checkout.path) { parent in
+                    DeveloperCommitOverview(commit: selected, checkout: checkout.path, avatar: avatars[selected.id]) { parent in
                         if visible.contains(where: { $0.id == parent }) { selectedID = parent }
                         else { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(parent, forType: .string) }
                     }.id(selected.id)
@@ -572,6 +624,7 @@ struct DeveloperHistoryView: View {
 private struct DeveloperCommitOverview: View {
     let commit: DeveloperHistoryCommit
     let checkout: URL
+    let avatar: URL?
     let parentAction: (String) -> Void
     @State private var details: DeveloperCommitDetails?
     @State private var error: String?
@@ -590,7 +643,10 @@ private struct DeveloperCommitOverview: View {
                         }
                         GridRow {
                             Text("Author").foregroundStyle(.secondary)
-                            Text(details.authorEmail.isEmpty ? commit.author : "\(commit.author) <\(details.authorEmail)>").textSelection(.enabled)
+                            HStack(spacing: 7) {
+                                DeveloperAuthorAvatar(url: avatar ?? commit.noReplyAvatar, size: 22)
+                                Text(details.authorEmail.isEmpty ? commit.author : "\(commit.author) <\(details.authorEmail)>").textSelection(.enabled)
+                            }
                         }
                         if let date = commit.date {
                             GridRow {
@@ -896,6 +952,7 @@ private struct DeveloperHistoryTable: NSViewRepresentable {
     let commits: [DeveloperHistoryCommit]
     let graph: DeveloperCommitGraph
     let width: CGFloat
+    let avatars: [String: URL]
     @Binding var selection: String?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -935,11 +992,12 @@ private struct DeveloperHistoryTable: NSViewRepresentable {
         guard let table = scroll.documentView as? NSTableView else { return }
         let coordinator = context.coordinator
         let previous = coordinator.parent.commits
+        let avatarsChanged = coordinator.parent.avatars != avatars
         let resized = coordinator.parent.width != width || coordinator.parent.graph.width != graph.width
         coordinator.parent = self
         coordinator.updating = true
         defer { coordinator.updating = false }
-        if previous != commits || table.numberOfRows != commits.count {
+        if previous != commits || avatarsChanged || table.numberOfRows != commits.count {
             table.tableColumns.first?.width = CGFloat(graph.width * 11 + 17)
             table.reloadData()
         }
@@ -1007,7 +1065,9 @@ private struct DeveloperHistoryTable: NSViewRepresentable {
                                 .help(commit.references)
                         }
                         DeveloperCommitTitle(title: commit.title)
-                    case "author": Text(commit.author)
+                    case "author":
+                        DeveloperAuthorAvatar(url: parent.avatars[commit.id] ?? commit.noReplyAvatar, size: 17)
+                        Text(commit.author)
                     case "date": if let date = commit.date { Text(date, format: .dateTime.year().month().day()) }
                     default: Text(commit.id.prefix(7)).monospaced()
                     }
@@ -1027,6 +1087,24 @@ private struct DeveloperHistoryTable: NSViewRepresentable {
             NSColor.controlAccentColor.withAlphaComponent(isEmphasized ? 0.15 : 0.09).setFill()
             dirtyRect.fill()
         }
+    }
+}
+
+private struct DeveloperAuthorAvatar: View {
+    let url: URL?
+    let size: CGFloat
+
+    var body: some View {
+        AsyncImage(url: url) { phase in
+            if let image = phase.image {
+                image.resizable().scaledToFill()
+            } else {
+                Image(systemName: "person.crop.circle.fill").resizable().foregroundStyle(.tertiary)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .accessibilityHidden(true)
     }
 }
 

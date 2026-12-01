@@ -92,6 +92,10 @@ struct DeveloperAPI {
     }
 
     func project() async throws -> DeveloperProject { try await json("project") }
+    func serverStatus() async throws -> DeveloperProjectServerStatus { try await json("status") }
+    func checkServer() async throws {
+        let _: DeveloperProjectServerStatus = try await json(post("check"))
+    }
     func jobs() async throws -> [DeveloperJob] { try await json("jobs") }
 
     func submit(_ input: DeveloperJobRequest) async throws -> DeveloperJob {
@@ -151,7 +155,7 @@ struct DeveloperAPI {
         }
     }
 
-    func download(_ job: DeveloperJob, to destination: URL) async throws {
+    func download(_ job: DeveloperJob, to destination: URL, replaceExisting: Bool = true) async throws {
         let (temporaryFile, response) = try await Self.session.download(for: makeRequest("download", id: job.id))
         try Self.validate(response)
         guard (response as? HTTPURLResponse)?.mimeType == "application/zip" else {
@@ -162,7 +166,7 @@ struct DeveloperAPI {
         let staged = destination.deletingLastPathComponent().appendingPathComponent(".shiphook-\(UUID().uuidString).zip")
         defer { try? fileManager.removeItem(at: staged) }
         try fileManager.copyItem(at: temporaryFile, to: staged)
-        if fileManager.fileExists(atPath: destination.path) {
+        if replaceExisting && fileManager.fileExists(atPath: destination.path) {
             _ = try fileManager.replaceItemAt(destination, withItemAt: staged)
         } else {
             try fileManager.moveItem(at: staged, to: destination)

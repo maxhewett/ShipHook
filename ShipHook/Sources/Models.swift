@@ -630,6 +630,7 @@ struct RepositoryRuntimeState: Identifiable {
     var lastCommitAuthorLogin: String?
     var lastCommitAuthorAvatarURL: URL?
     var lastCommitAuthorProfileURL: URL?
+    var lastActionWasDeveloperCheck = false
 
     static func initial(id: String) -> RepositoryRuntimeState {
         RepositoryRuntimeState(

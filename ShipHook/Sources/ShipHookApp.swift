@@ -62,7 +62,8 @@ struct ShipHookApp: App {
                 .environmentObject(updater)
         }
         .commands {
-            CommandGroup(after: .appInfo) {
+            CommandGroup(replacing: .appInfo) {
+                Button("About ShipHook", action: ShipHookVersion.showAboutPanel)
                 Button("Check for Updates...") {
                     updater.checkForUpdates()
                 }

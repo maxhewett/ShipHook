@@ -16,6 +16,16 @@ enum DeveloperJobAction: String, Codable, CaseIterable, Identifiable {
         case .stable: "Publish Stable"
         }
     }
+
+    var explanation: String {
+        switch self {
+        case .workingCopy: "Build, sign, and notarize your local changes on the build Mac, then launch the app here."
+        case .preview: "Build the selected pushed commit with ad hoc signing and return a private ZIP."
+        case .test: "Sign and notarize the selected pushed commit and return a private ZIP."
+        case .beta: "Publish a prerelease from the current release branch tip."
+        case .stable: "Publish a stable release from the current release branch tip."
+        }
+    }
 }
 
 struct DeveloperProject: Codable, Identifiable, Equatable {
@@ -36,8 +46,25 @@ struct DeveloperProject: Codable, Identifiable, Equatable {
     var serverStatus: DeveloperProjectServerStatus? = nil
     var xcodeScheme: String? = nil
     var xcodeProductName: String? = nil
+    var supportsServerCheck: Bool? = nil
+    var pushTargets: [DeveloperPushTarget]? = nil
 
     var slug: String { "\(owner)/\(repository)" }
+}
+
+struct DeveloperPushTarget: Codable, Equatable, Sendable {
+    let name: String
+    let branch: String
+    let monitored: Bool
+    let scheme: String?
+    let product: String?
+    let configuration: String?
+    let publishedVersion: String?
+    let publishedBuild: String?
+    let autoIncrementBuild: Bool
+    let skipsUnchangedBuild: Bool
+    var publishedBetaVersion: String? = nil
+    var publishedBetaBuild: String? = nil
 }
 
 struct DeveloperProjectServerStatus: Codable, Equatable {
@@ -59,6 +86,28 @@ struct DeveloperProjectServerStatus: Codable, Equatable {
     let lastCheck: Date?
     let lastBuild: Date?
     let lastBuiltCommit: String?
+    var buildPhase: String? = nil
+    var lastActionWasCheck: Bool? = nil
+
+    var isBusy: Bool { activity == "polling" || activity == "building" }
+
+    var activityTitle: String? {
+        switch (activity, buildPhase) {
+        case ("polling", _): "Checking GitHub"
+        case ("building", "queued"): "Server Build Queued"
+        case ("building", "syncing"): "Fetching Source"
+        case ("building", "planningRelease"): "Planning Release"
+        case ("building", "archiving"): "Archiving in Xcode"
+        case ("building", "signing"): "Signing"
+        case ("building", "notarizing"): "Notarizing"
+        case ("building", "publishing"): "Publishing Release"
+        case ("building", _): "Building on Server"
+        case ("succeeded", _): "Server Build Succeeded"
+        case ("failed", _): lastActionWasCheck == true ? "GitHub Check Failed" : "Server Build Failed"
+        case ("idle", _) where lastActionWasCheck == true: "GitHub Check Complete"
+        default: nil
+        }
+    }
 }
 
 enum DeveloperBuildStage: String, Codable, CaseIterable {
@@ -139,6 +188,18 @@ enum ShipHookFeedCommit {
         return subject.hasPrefix("chore(shiphook): ")
             && (subject.contains("[shiphook skip]") || subject.contains("[skip shiphook]"))
             && (subject.contains("appcast") || subject.contains("rollback"))
+    }
+
+    static func isManagedPath(_ path: String) -> Bool {
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.first == "docs" else { return false }
+        var relative = components.dropFirst()
+        if relative.first == "apps", relative.count >= 3, !relative[relative.index(after: relative.startIndex)].isEmpty {
+            relative = relative.dropFirst(2)
+        }
+        if relative.first == "beta" { relative = relative.dropFirst() }
+        return relative.elementsEqual(["appcast.xml"]) ||
+            (relative.count == 2 && relative.first == "release-notes" && relative.last?.hasSuffix(".html") == true)
     }
 }
 

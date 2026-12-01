@@ -156,7 +156,7 @@ struct ReleasePlanner {
         )
     }
 
-    private func fetchLatestAppcastVersion(for repository: RepositoryConfiguration, channel: ReleaseChannel) throws -> AppcastVersion? {
+    func fetchLatestAppcastVersion(for repository: RepositoryConfiguration, channel: ReleaseChannel) throws -> AppcastVersion? {
         guard let urlString = resolvedAppcastURL(for: repository, channel: channel), let url = URL(string: urlString) else {
             return nil
         }
@@ -253,7 +253,7 @@ struct ReleasePlanner {
         )
     }
 
-    private func resolvedAppcastURL(for repository: RepositoryConfiguration, channel: ReleaseChannel) -> String? {
+    func resolvedAppcastURL(for repository: RepositoryConfiguration, channel: ReleaseChannel) -> String? {
         guard repository.githubOnlyReleases != true else { return nil }
         if let configured = repository.sparkle?.appcastURL?.trimmingCharacters(in: .whitespacesAndNewlines),
            !configured.isEmpty,

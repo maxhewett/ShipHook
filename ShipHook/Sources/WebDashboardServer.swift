@@ -572,6 +572,8 @@ struct DesktopWebAccount: Identifiable {
 
 enum DeveloperServerCommand {
     case project(String, canPublish: Bool, canImportArchive: Bool, canRunWorkingCopy: Bool = false)
+    case status(String)
+    case check(String)
     case jobs(String, tokenID: String)
     case submit(DeveloperJobRequest)
     case runWorkingCopy(String, tokenID: String, DeveloperWorkingCopyBuild)
@@ -584,7 +586,7 @@ enum DeveloperServerCommand {
 
     var repositoryID: String {
         switch self {
-        case let .project(id, _, _, _), let .jobs(id, _), let .file(id, _, _, _),
+        case let .project(id, _, _, _), let .status(id), let .check(id), let .jobs(id, _), let .file(id, _, _, _),
              let .runWorkingCopy(id, _, _), let .stopWorkingCopy(id, _, _),
              let .beginArchive(id, _, _), let .archiveChunk(id, _, _, _, _),
              let .finishArchive(id, _, _), let .cancelArchive(id, _, _): id
@@ -595,6 +597,7 @@ enum DeveloperServerCommand {
 
 enum DeveloperServerResponse {
     case project(DeveloperProject)
+    case status(DeveloperProjectServerStatus)
     case jobs([DeveloperJob])
     case job(DeveloperJob)
     case file(URL)
@@ -929,6 +932,12 @@ final class WebDashboardServer {
 
         server["/api/v1/developer/project"] = { [weak self] request in
             self?.handleDeveloperRequest(request, route: .project) ?? .internalServerError
+        }
+        server.GET["/api/v1/developer/status"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .status) ?? .internalServerError
+        }
+        server.POST["/api/v1/developer/check"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .check) ?? .internalServerError
         }
 
         server.GET["/developer/connect"] = { [weak self] request in
@@ -1879,7 +1888,7 @@ final class WebDashboardServer {
         }
     }
 
-    private enum DeveloperRoute { case project, list, submit, runWorkingCopy, stopWorkingCopy, log, download, beginArchive, archiveChunk, finishArchive, cancelArchive }
+    private enum DeveloperRoute { case project, status, check, list, submit, runWorkingCopy, stopWorkingCopy, log, download, beginArchive, archiveChunk, finishArchive, cancelArchive }
 
     private func performDeveloper(_ command: DeveloperServerCommand) throws -> DeveloperServerResponse {
         try DispatchQueue.main.sync {
@@ -1897,6 +1906,10 @@ final class WebDashboardServer {
             case .project:
                 command = .project(access.repositoryID, canPublish: access.canPublish, canImportArchive: access.canImportArchive,
                                    canRunWorkingCopy: access.canRunWorkingCopy)
+            case .status:
+                command = .status(access.repositoryID)
+            case .check:
+                command = .check(access.repositoryID)
             case .list:
                 command = .jobs(access.repositoryID, tokenID: access.tokenID)
             case .submit:
@@ -1946,6 +1959,11 @@ final class WebDashboardServer {
             }
             switch try performDeveloper(command) {
             case let .project(project): return jsonResponse(for: project, request: request)
+            case let .status(status):
+                if route == .check {
+                    securityController.recordAuditEvent(action: "developer.check", detail: access.repositoryID, request: request, username: access.username)
+                }
+                return jsonResponse(for: status, request: request)
             case let .jobs(jobs): return jsonResponse(for: jobs, request: request)
             case let .upload(id): return jsonResponse(for: id, request: request)
             case let .offset(offset): return jsonResponse(for: offset, request: request)
@@ -7284,7 +7302,7 @@ private final class WebDashboardSecurityController {
 
         switch (shortVersion?.trimmingCharacters(in: .whitespacesAndNewlines), buildVersion?.trimmingCharacters(in: .whitespacesAndNewlines)) {
         case let (short?, build?) where !short.isEmpty && !build.isEmpty && short != build:
-            return "v\(short) (\(build))"
+            return "v\(short) (\(ShipHookVersion.displayBuild(build)))"
         case let (short?, _) where !short.isEmpty:
             return "v\(short)"
         case let (_, build?) where !build.isEmpty:

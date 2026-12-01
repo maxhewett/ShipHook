@@ -31,8 +31,6 @@ final class AppUpdater: NSObject, ObservableObject {
         }
     }
 
-    private static let fallbackFeedURL = "https://maxhewett.github.io/ShipHook/appcast.xml"
-    private static let fallbackPublicKey = "rxaJsfCpTKtpqRubSfkJwKnztT5S8RHsdAueuT+jKck="
     private static let updateChannelDefaultsKey = "ShipHookAppUpdateChannel"
 
     @Published private(set) var isConfigured = false
@@ -55,17 +53,15 @@ final class AppUpdater: NSObject, ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let bundlePublicKey = (bundle.object(forInfoDictionaryKey: "SUPublicEDKey") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let feedURL = bundleFeedURL.isEmpty ? Self.fallbackFeedURL : bundleFeedURL
-        stableFeedURL = feedURL
-        let publicKey = bundlePublicKey.isEmpty ? Self.fallbackPublicKey : bundlePublicKey
-        let configured = !feedURL.isEmpty && !publicKey.isEmpty
+        stableFeedURL = bundleFeedURL
+        let configured = !bundleFeedURL.isEmpty && !bundlePublicKey.isEmpty
 
-        let initialFeedURL = Self.resolvedFeedURL(stableFeedURL: feedURL, channel: persistedChannel)
+        let initialFeedURL = Self.resolvedFeedURL(stableFeedURL: stableFeedURL, channel: persistedChannel)
 
         super.init()
 
         feedURLString = initialFeedURL
-        hasPublicKey = !publicKey.isEmpty
+        hasPublicKey = !bundlePublicKey.isEmpty
         isConfigured = configured
 
 #if canImport(Sparkle) && !(DEBUG && SHIPHOOK_MEDIA)

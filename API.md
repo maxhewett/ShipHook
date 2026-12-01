@@ -132,6 +132,8 @@ API token creation, token revocation, build/check/pull/reclone actions, hard res
 
 The developer API uses project-bound bearer tokens. ShipHook Developer obtains and stores a token automatically after browser sign-in. To make a manual token, use **Account & Security → ShipHook Developer** or call `POST /api/auth/tokens` as an administrator with a `repositoryID` and `scopes: ["developer-test"]`. Add `developer-publish` for beta and stable publication and `developer-archive` for archive uploads. Use HTTPS for public servers. Developer also accepts HTTP on loopback and private networks.
 
+For a local agent on a development Mac, use the [ShipHook Developer CLI](README.md#use-shiphook-developer-from-an-agent) with an opted-in project connection.
+
 The app probes guided setup at `GET /api/v1/developer/setup` and starts setup at `POST /api/v1/developer/setup/start` with an `owner`, `repository`, `branch`, and `scheme`. A dashboard administrator approves the request in the browser. The existing developer sign-in poll returns a project token when cloning, inspection, and registration finish. The project response advertises `supportsPreviewBuilds` when the server supports the `preview` job action. Preview jobs use the `developer-test` scope and return a private, ad hoc signed ZIP.
 
 `POST /api/v1/developer/run` takes a run UUID, a server-enabled `branch`, a pushed `baseCommit`, and a base64-encoded Git `patch` up to 12 MiB before encoding. `POST /api/v1/developer/run/stop?id=<UUID>` stops a queued or running job. Both require `developer-worktree` with `developer-test`. Working-copy jobs, logs, and downloads are visible to the submitting connection. A reverse proxy must accept the encoded request body, up to approximately 17 MiB.
@@ -141,6 +143,8 @@ To sign in from the companion, call `POST /api/v1/developer/sign-in/start` to ge
 | Method | Path | Result |
 | --- | --- | --- |
 | GET | `/api/v1/developer/project` | Project identity, allowed branches, and token capabilities |
+| GET | `/api/v1/developer/status` | Release mode, current check or build phase, and last check and build timestamps |
+| POST | `/api/v1/developer/check` | Check the configured GitHub branch without building or publishing. Poll `status` for the result. |
 | GET | `/api/v1/developer/jobs` | Recent jobs for this project, including state and download availability |
 | POST | `/api/v1/developer/jobs` | Queue a private test, beta release, or stable release |
 | GET | `/api/v1/developer/log?id=JOB_ID` | UTF-8 tail of the job's console log |

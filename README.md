@@ -26,19 +26,23 @@ ShipHook is a macOS app used to automate signing & deployment of other macOS app
 
 ## ShipHook Developer
 
-Build the **ShipHook Developer** scheme to run the companion app. It runs on macOS 26 or later and connects to the dashboard on your ShipHook build Mac. Select a commit in **History** to read its metadata, review individual changes, or browse its file tree. In **Working Copy**, filter the staged and unstaged trees, stage files or individual hunks, and write or amend a commit. Fetch, pull, push, and stash are available in the repository toolbar. Branch, tag, stash, and commit actions are available from their menus. Pull request checks use your GitHub CLI session.
+Build the **ShipHook Developer** scheme to run the companion app. It runs on macOS 26 or later and connects to the dashboard on your ShipHook build Mac. Select a commit in **History** to read its metadata, review individual changes, or browse its file tree. In **Working Copy**, filter the staged and unstaged trees, stage files or individual hunks, and write or amend a commit. Fetch, pull, push, and stash are available in the repository toolbar. Branch, tag, stash, and commit actions are available from their menus. Pull request checks and the lookup of GitHub commit authors use your GitHub CLI session.
+
+The Git status bar shows operations in progress and commits waiting to push. Open the waiting commits badge to inspect them and edit the latest unpublished commit’s message. If your branch has diverged from origin, use the Pull menu to merge or rebase. Resolve conflicts in **Working Copy** by choosing a side or editing the file and staging your resolution, then use **Continue** or **Abort** in the operation banner.
+
+Before pushing a managed release branch, Developer checks the version and build number in the commits being pushed and shows which apps the build Mac is monitoring on that branch. If the release versions are unchanged, you can return to the working copy or confirm the push anyway. **ShipHook Developer → Settings → Push** controls version checks, warnings about monitored branches, and whether Developer automatically replays outgoing commits over incoming ShipHook appcast updates. Other incoming changes use the normal pull and conflict controls.
 
 1. On the build Mac, enable the Web Dashboard and create a web account under **Settings → Automation → Web Accounts**. Set the server’s GitHub credentials if it needs access to a private repository.
 2. In Developer, choose **Add Server**. Use `http://localhost:8787` on the build Mac or the server’s HTTPS URL. For private-network HTTP, enter the build Mac’s private IPv4 address under **Settings → Automation → Web Dashboard**, click **Apply**, save, and use the displayed URL.
 3. Choose your local GitHub checkout, confirm the scheme and branch, and click **Add Project**. Sign in to ShipHook in the browser and approve the project. ShipHook clones the pushed branch on the build Mac, detects the bundle ID, and configures signing from the available identities and profiles. Choose a signing identity or profile in the browser when the server has several.
-4. Commit and push through Xcode, the Developer **Git** pane, or your regular Git client. In **Build & Release**, choose **Build Preview** to archive the pushed commit and download a private, ad hoc signed ZIP without Apple distribution credentials.
+4. Commit and push through Xcode, ShipHook Developer’s repository toolbar, or your regular Git client. Choose **Build Preview** from the build menu to archive a pushed commit and download a private, ad hoc signed ZIP without Apple distribution credentials.
 5. When you’re ready to distribute, configure a Developer ID Application identity and notarization profile on the build Mac. Choose **Build for Testing** for a private notarized ZIP, or **Publish Beta** or **Publish Stable** to create a GitHub Release. Publishing needs GitHub access on the build Mac. Enable Sparkle feeds during approval for apps already set up to use Sparkle.
 
 Use the project switcher at the top of the sidebar (⇧⌘O) to search saved projects, add a project, or connect one that already exists on the build Mac. The app remembers the server and checkout for each project and keeps project credentials in Keychain.
 
 ### Run a working copy
 
-Click **Run** or press **⌘R** to build, sign, notarize, and launch the current working copy. If the server prompts for approval, select **Allow running uncommitted source on the build Mac** for the project. This grants the connection permission to run the project’s modified build scripts on the build Mac.
+Choose **Run Working Copy** from the build menu or press **⌘R** to build, sign, notarize, and launch the current working copy. The same menu offers **Check Server** to inspect the configured GitHub branch without starting a build and private builds from a pushed commit. The toolbar shows the current build or server status. If the server prompts for approval, select **Allow running uncommitted source on the build Mac** for the project. This grants the connection permission to run the project’s modified build scripts on the build Mac.
 
 Run includes staged, unstaged, and non-ignored untracked files. It uses a pushed ancestor on a branch enabled on the build Mac and sends up to 12 MiB of changes. The local index and refs stay intact. The server applies the snapshot in an isolated checkout and returns a private ZIP. **Stop** cancels the build or quits the downloaded app, and the toolbar status opens the run log. Run requires a Developer ID identity and notarization profile. Use **Build Preview** for ad hoc testing from a pushed commit.
 
@@ -50,19 +54,50 @@ To enable uploaded archives, set **Bundle Identifier for Archive Imports** in re
 
 Developer build logs and ZIPs are retained using the server's generated data retention count. Give developer tokens only to people you trust with the signed builds and logs for that project. Additional test branches can execute the project's build scripts on the build Mac.
 
+### Use ShipHook Developer from an agent
+
+Connect the project in the app and turn on **Allow local agent access** under **Server Status**. Use **Copy Agent Status Command** for the installed executable path and project ID.
+
+```sh
+developer="/Applications/ShipHook Developer.app/Contents/MacOS/ShipHook Developer"
+"$developer" --cli projects
+"$developer" --cli status PROJECT_ID
+"$developer" --cli git-status PROJECT_ID
+"$developer" --cli build PROJECT_ID preview main FULL_COMMIT_SHA
+"$developer" --cli jobs PROJECT_ID
+"$developer" --cli log PROJECT_ID JOB_ID
+"$developer" --cli download PROJECT_ID JOB_ID ./preview.zip
+```
+
+The CLI runs under your macOS account and uses the opted-in project's saved connection. It emits JSON and keeps the credential in Keychain. Run `--cli help` for all commands, including `check` and the Developer ID signed `test` build type. Publishing stays in the app's release controls.
+
 ## Web Dashboard Accounts
 
 In the ShipHook Mac app, open **Settings → Automation → Web Accounts** and create an invite for the first or any additional administrator. Open or copy the link so the recipient can set their password. For an invite to another Mac, use the dashboard URL the recipient can reach. If an older client or a script needs a manual developer token, create one under **Account & Security → ShipHook Developer** in the web dashboard.
 
 ## Multiple Apps in One Repository
 
-In **Add Repository**, click **Browse…** to choose the checkout, then select one shared Xcode Archive scheme per app. Each selection becomes its own ShipHook entry with a source branch, signing settings, build history, and release destination.
+In **Add Repository or App**, choose the checkout, then select one shared Xcode Archive scheme per app. For a repository already managed by ShipHook, use **Add App from This Checkout** on its header or from the repository row’s context menu. Each selection becomes its own entry with a source branch, signing settings, build history, and release destination.
 
 - Each app has its own stable and beta Sparkle feeds. For a namespace such as `editor`, the default paths are `docs/apps/editor/appcast.xml` and `docs/apps/editor/beta/appcast.xml`. Set the app target's `SUFeedURL` to its stable feed URL and use the Sparkle key that matches that target's `SUPublicEDKey`.
 - Each app gets its own GitHub tags, such as `editor-v1.2.3` and `editor-v1.2.3-beta`, so both apps can release the same version in one GitHub repository. Existing single-app configurations keep their current feeds and tags.
 - Set **Appcast Publishing Branch** to the branch that serves the `/docs` folder in GitHub Pages when it differs from the source branch. ShipHook commits the feed and notes there and tags the source commit used for the release.
 
 App helpers and extensions can stay in their parent app's scheme. Use separate schemes for independently distributed apps.
+
+### Release ShipHook Developer from this repository
+
+1. Update the build Mac to ShipHook 2.0.1 or later. In the existing **ShipHook** entry, choose **Add App from This Checkout** and select the **ShipHook Developer** scheme. The wizard copies the signing defaults and Pages branch from the existing entry.
+2. Confirm **Appcast Publishing Branch** is `main`. This repo’s Pages workflow already publishes the contents of `docs/` from `main`, including both appcasts. Confirm the Developer ID identity, notarization profile, and Sparkle private key on the build Mac. Both targets use the existing ShipHook Sparkle public key.
+3. Select the new **ShipHook Developer** entry and click **Check Now** to publish the first release from the pushed branch. It starts in manual release mode. Keep it there to release Developer separately or enable monitoring when you want it to publish on pushes.
+4. Install the **ShipHook Developer** ZIP from its GitHub release. In that app’s menu, choose **Check for Updates…** or select the **Stable** or **Beta** update channel.
+
+| App | Stable GitHub tag | Stable appcast in the repo |
+| --- | --- | --- |
+| ShipHook | `v2.0.1` | `docs/appcast.xml` |
+| ShipHook Developer | `shiphook-developer-v1.0.1` | `docs/apps/shiphook-developer/appcast.xml` |
+
+Beta tags add `-beta` and beta feeds live in a `beta/` folder next to each stable feed. Developer releases stay under their own tags in GitHub Releases. The repository’s **Latest** link remains the server download.
 
 ### App Bundle ID
 
@@ -79,6 +114,12 @@ Use **Bundle ID Override** when adding an app or under **Build Automation** for 
 7. Build using `xcodebuild archive` or a custom shell command.
 8. Publish the release artifact, appcast, and optional appcast commit push.
 9. Surface live pipeline phase, status, and log output in the app.
+
+When a GitHub branch’s history is rewritten, the build Mac can recover a clean checkout whose current commits were previously on origin. It saves the previous tip under `shiphook-backup/` before switching to the new branch tip. Local-only commits and tracked changes require review before recovery.
+
+## Versioning ShipHook
+
+Bump the marketing version and set `CURRENT_PROJECT_VERSION` in both configurations of the target you’re releasing. Use `date -u +%y%m%d%H%M` for the build number. The About panels and web sign-in page display the UTC build stamp as `DDMMYYHHMM`. Sparkle uses the sortable year-first bundle version so updates remain ordered across month and year boundaries.
 
 ## Dashboard Features
 
@@ -197,22 +238,7 @@ Use:
 
 ## ShipHook Self-Updates
 
-ShipHook itself now includes a Sparkle updater entry point using `SPUStandardUpdaterController`.
-
-You can trigger it from:
-
-- the app menu: `Check for Updates...`
-- the menu bar extra: `Check for Updates...`
-
-ShipHook currently ships with these Sparkle Info.plist-style build settings:
-
-Important:
-
-- ShipHook's own release feed must exist and be signed correctly for Sparkle to work
-
-The updater implementation lives in:
-
-- [`AppUpdater.swift`](/Users/max/Developer/ShipHook/ShipHook/Sources/AppUpdater.swift)
+Both apps use `SPUStandardUpdaterController` with the feed and public key embedded in their own Info.plist. Open **Check for Updates…** from either app’s menu. ShipHook also offers it in the menu bar. See [AppUpdater.swift](ShipHook/Sources/AppUpdater.swift).
 
 ## Build
 
