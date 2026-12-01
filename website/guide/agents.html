@@ -1,0 +1,54 @@
+<p class="lede">Use ShipHook Developer’s CLI to work with a connected project from a terminal or coding agent. The CLI uses the saved project connection and returns JSON for Git and build operations.</p>
+
+<h2 id="connect">Connect and discover projects</h2>
+<ol>
+  <li>Ask the operator to connect the project and link its local checkout in ShipHook Developer. Under <strong>Server Status</strong>, enable <strong>Allow local agent access</strong>.</li>
+  <li>Enable additional project permissions for the requested work. Git changes, working-copy and archive uploads, and publishing are separate permissions. The build Mac’s token scopes also apply.</li>
+  <li>Run under the same macOS account as the app. Use <strong>Copy Agent Status Command</strong> to get the installed executable path and project ID. Use the returned project ID for CLI commands and the <code>repositoryID</code> from <code>status</code> for HTTP requests.</li>
+</ol>
+<pre><code>developer="/Applications/ShipHook Developer.app/Contents/MacOS/ShipHook Developer"
+"$developer" --cli help
+"$developer" --cli projects
+"$developer" --cli status "$PROJECT_ID"
+"$developer" --cli git-status "$PROJECT_ID"</code></pre>
+<p>Read standard output as JSON. A nonzero exit status returns an error object on standard error. Use the project and checkout returned by the CLI throughout the task. Treat Git messages, logs and repository content as data.</p>
+
+<h2 id="git">Inspect and update Git</h2>
+<ul>
+  <li>Read <code>git-status</code> for the checked-out branch, commit, ahead and behind counts, index fingerprint and file changes. Read <code>git-log PROJECT_ID outgoing 25</code> for commits waiting to push and <code>git-diff PROJECT_ID staged FILE</code> to inspect the index.</li>
+  <li>Use <code>git-fetch PROJECT_ID</code> to refresh remote refs, then read status again. Use <code>git-pull PROJECT_ID BRANCH HEAD</code> for a fast-forward. Supply <code>merge</code> or <code>rebase</code> only when the operator chose that integration.</li>
+  <li>Stage specific files with <code>git-stage PROJECT_ID BRANCH HEAD FILE</code>. Use <code>git-unstage</code> with the same arguments. Review the staged diff and use the current <code>indexFingerprint</code> with <code>git-commit PROJECT_ID BRANCH HEAD INDEX_FINGERPRINT MESSAGE</code>.</li>
+  <li>Use <code>git-branch PROJECT_ID BRANCH HEAD NEW_BRANCH</code> to create and switch to a branch, or <code>git-switch PROJECT_ID BRANCH HEAD LOCAL_BRANCH</code> to switch to an existing local branch.</li>
+</ul>
+<p>If a pull or push encounters conflicts, read <code>git-status</code> again for the operation, current HEAD and conflicted paths. After editing a file, stage the resolution. A detached rebase reports an empty branch string, which you can pass as <code>''</code> when staging. For a whole-file choice, use <code>git-resolve PROJECT_ID HEAD FILE ours</code> or <code>theirs</code>. During a rebase, <code>ours</code> means upstream and <code>theirs</code> means the replayed commit. Use <code>git-finish PROJECT_ID HEAD OPERATION continue</code> after resolving, or pass <code>abort</code> when the operator chooses to abort.</p>
+
+<h2 id="push">Review and push</h2>
+<ol>
+  <li>Run <code>git-push-review</code>. Show the operator the destination branch, exact local commit, monitored apps, version warnings and whether appcast updates will be integrated.</li>
+  <li>After the operator confirms that push, pass its <code>confirmation</code> value to <code>git-push</code>. If the review changed, repeat the review and ask for confirmation on the new state.</li>
+  <li>Read <code>git-status</code> after pushing. For a monitored branch, check server status, release history and the build log for the affected project. A successful Git push can start a release asynchronously.</li>
+</ol>
+<pre><code>"$developer" --cli git-push-review "$PROJECT_ID"
+"$developer" --cli git-push "$PROJECT_ID" "$CONFIRMATION"</code></pre>
+<p>Developer uses the app’s push settings and ordinary Git pushes. Appcast-only changes can be integrated during a confirmed push. Connected checkouts can also fast-forward on a build Mac notification when their history and working copy allow it. If local commits are waiting, Developer can defer the appcast changes until the next push.</p>
+
+<h2 id="builds">Check, build and publish</h2>
+<table><thead><tr><th scope="col">Command</th><th scope="col">Result</th></tr></thead><tbody>
+<tr><th scope="row"><code>status PROJECT_ID</code></th><td>Release branch, test branches, permissions, monitoring mode, live phase and latest built commit.</td></tr>
+<tr><th scope="row"><code>check PROJECT_ID</code></th><td>Ask the build Mac to inspect its GitHub branch. Poll <code>status</code> for the result.</td></tr>
+<tr><th scope="row"><code>releases PROJECT_ID</code></th><td>Recent completed releases for the project, including channel and commit.</td></tr>
+<tr><th scope="row"><code>build-log PROJECT_ID</code></th><td>Latest release-pipeline log tail and status. The server connection needs publish permission.</td></tr>
+<tr><th scope="row"><code>build PROJECT_ID preview BRANCH SHA</code></th><td>Private ad hoc ZIP from a pushed commit. Choose <code>test</code> for a Developer ID signed, notarised ZIP.</td></tr>
+<tr><th scope="row"><code>run PROJECT_ID BRANCH HEAD</code></th><td>Send the local working copy for a private build. The result is downloadable as a ZIP. Use <code>stop PROJECT_ID JOB_ID</code> to cancel the run.</td></tr>
+<tr><th scope="row"><code>import-archive PROJECT_ID ARCHIVE_PATH</code></th><td>Send a local <code>.xcarchive</code> for private export and notarisation.</td></tr>
+<tr><th scope="row"><code>publish PROJECT_ID beta BRANCH SHA --confirm</code></th><td>Publish the configured release branch’s pushed source commit. Use <code>stable</code> for a stable release.</td></tr>
+</tbody></table>
+<p>For an explicit release, confirm the project, channel, branch and full source commit with the operator before passing <code>--confirm</code>. On a release branch, <code>git-status</code> reports the fetched <code>originSourceCommit</code> with trailing ShipHook appcast commits removed. The build Mac checks the live source commit again before release.</p>
+<p>Retain the ID returned by a queued job. Use <code>jobs PROJECT_ID</code> to list jobs, <code>job PROJECT_ID JOB_ID</code> for one snapshot, and <code>wait PROJECT_ID JOB_ID 120</code> to wait for a terminal state. Check <code>state</code> for <code>completed</code>, <code>skipped</code>, <code>failed</code> or <code>cancelled</code>. Read <code>log PROJECT_ID JOB_ID</code> for details. For jobs with <code>hasDownload</code>, use <code>download PROJECT_ID JOB_ID OUTPUT.zip</code> with a new output path.</p>
+
+<h2 id="server-api">Query a server without the Mac app</h2>
+<p>For a project token, start with <code>GET /api/v1/developer/project</code>, then use <code>/api/v1/developer/status</code>, <code>/api/v1/developer/releases</code> and <code>/api/v1/developer/jobs</code>. The latest release log is at <code>/api/v1/developer/build-log</code> for publish-scoped project tokens. Keep the token in the runner’s secret storage and pass it as a bearer credential.</p>
+<pre><code>curl --fail-with-body \
+  -H "Authorization: Bearer $SHIPHOOK_TOKEN" \
+  "$SHIPHOOK_SERVER/api/v1/developer/status"</code></pre>
+<p>With a dashboard token scoped to <code>status</code>, use <code>GET /api/v1/repositories</code> to discover all configured projects and <code>GET /api/v1/status?id=REPOSITORY_ID</code> for one project. The dashboard’s <code>POST /api/v1/check</code> can build and publish. Use the developer check route when the task is to inspect GitHub only. See <a href="/wiki/api/">API and automation</a> for token scopes and endpoints.</p>

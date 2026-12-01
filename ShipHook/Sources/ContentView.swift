@@ -103,9 +103,25 @@ struct ContentView: View {
             }
 
             ScrollView {
+                let repositories = appState.configuration.repositories
+                let groups = Dictionary(grouping: repositories, by: \.xcodeProjectGroup)
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(appState.configuration.repositories, id: \.id) { repo in
-                        repositoryRow(repo)
+                    ForEach(repositories) { repo in
+                        if let group = repo.xcodeProjectGroup, let apps = groups[group], apps.count > 1 {
+                            if apps.first?.id == repo.id {
+                                Section {
+                                    ForEach(apps) { repositoryRow($0) }
+                                } header: {
+                                    Label(group.name, systemImage: "folder")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .help("\(repo.owner)/\(repo.repo) · \(group.path)")
+                                        .accessibilityAddTraits(.isHeader)
+                                }
+                            }
+                        } else {
+                            repositoryRow(repo)
+                        }
                     }
                 }
                 .padding(.horizontal, 14)

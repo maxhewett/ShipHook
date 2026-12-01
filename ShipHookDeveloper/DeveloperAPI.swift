@@ -68,16 +68,22 @@ struct DeveloperAPI {
         }
     }
 
-    static func beginBrowserSignIn(address: String, setup: DeveloperProjectSetup? = nil) async throws -> BrowserSignIn {
+    static func beginBrowserSignIn(address: String, setup: DeveloperProjectSetup? = nil, preferredProjectID: String? = nil) async throws -> BrowserSignIn {
         let server = try serverURL(address)
         let route = setup == nil ? "sign-in/start" : "setup/start"
         let body = try setup.map { try JSONEncoder().encode($0) }
-        let challenge: DeveloperSignInChallenge = try await signInRequest(route, server: server, body: body)
+        let query = preferredProjectID.map { [URLQueryItem(name: "project", value: $0)] } ?? []
+        let challenge: DeveloperSignInChallenge = try await signInRequest(route, server: server, body: body, query: query)
         return BrowserSignIn(server: server, challenge: challenge)
     }
 
-    private static func signInRequest<T: Decodable>(_ route: String, server: URL, body: Data? = nil) async throws -> T {
-        var request = URLRequest(url: server.appendingPathComponent("api/v1/developer/\(route)"), timeoutInterval: 15)
+    private static func signInRequest<T: Decodable>(
+        _ route: String, server: URL, body: Data? = nil, query: [URLQueryItem] = []
+    ) async throws -> T {
+        let endpoint = server.appendingPathComponent("api/v1/developer/\(route)")
+        var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
+        if !query.isEmpty { components?.queryItems = query }
+        var request = URLRequest(url: components?.url ?? endpoint, timeoutInterval: 15)
         request.httpMethod = "POST"
         if let body {
             request.httpBody = body
@@ -93,6 +99,8 @@ struct DeveloperAPI {
 
     func project() async throws -> DeveloperProject { try await json("project") }
     func serverStatus() async throws -> DeveloperProjectServerStatus { try await json("status") }
+    func releases() async throws -> [DeveloperReleaseBuild] { try await json("releases") }
+    func buildLog() async throws -> DeveloperReleaseLog { try await json("build-log") }
     func checkServer() async throws {
         let _: DeveloperProjectServerStatus = try await json(post("check"))
     }

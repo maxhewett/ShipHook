@@ -23,15 +23,22 @@ enum CommandError: LocalizedError {
         }
 
         let lines = trimmed.split(separator: "\n", omittingEmptySubsequences: false)
-        let interestingLines = lines.filter { line in
+        var diagnostics: [Substring] = []
+        var context: [Substring] = []
+        for line in lines {
             let lowercased = line.lowercased()
-            return lowercased.contains("error:")
-                || lowercased.contains("fatal:")
-                || lowercased.contains("failed")
+            if lowercased.contains("error:") || lowercased.contains("fatal:")
+                || lowercased.contains("the timestamp service is not available") {
+                diagnostics.append(line)
+            } else if lowercased.contains("failed")
                 || lowercased.contains("permission denied")
-                || lowercased.contains("could not")
+                || lowercased.contains("could not") {
+                context.append(line)
+            }
         }
-        let selectedLines = (interestingLines.isEmpty ? Array(lines.suffix(12)) : Array(interestingLines.suffix(10)))
+        let selectedLines = diagnostics.isEmpty && context.isEmpty
+            ? Array(lines.suffix(12))
+            : Array(diagnostics.prefix(6)) + Array(context.suffix(10 - min(diagnostics.count, 6)))
         let summary = selectedLines
             .map { line -> String in
                 let text = String(line).trimmingCharacters(in: .whitespacesAndNewlines)

@@ -18,6 +18,7 @@ GUIDES = (
     ("signing", "Signing and notarisation", "Install Developer ID, configure a notary profile and verify the exported app."),
     ("publishing", "Publishing and Sparkle", "Set up the stable and beta feeds, release notes, versioning and GitHub Releases."),
     ("developer", "ShipHook Developer", "Connect a checkout, use Git, run local changes and hand off Xcode archives."),
+    ("agents", "Instructions for AI agents", "Use the Developer CLI to inspect Git, review pushes, run builds and query the build Mac."),
     ("dashboard", "Web dashboard and access", "Enable the dashboard, invite administrators and approve Developer connections."),
     ("troubleshooting", "Troubleshooting", "Diagnose missing builds, signing errors, feed issues and failed developer jobs."),
     ("api", "API and automation", "Read status and trigger work from CI using scoped bearer tokens."),

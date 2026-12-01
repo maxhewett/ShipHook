@@ -10,6 +10,7 @@ struct PipelineOutcome {
     var summary: String
     var releaseChannel: ReleaseChannel
     var publishedBuildVersion: String? = nil
+    var feedUpdate: DeveloperFeedUpdate? = nil
 }
 
 private struct ReleaseNotesSource {
@@ -233,7 +234,8 @@ struct PipelineRunner {
                     skippedPublish: false,
                     summary: summary,
                     releaseChannel: releaseChannel,
-                    publishedBuildVersion: buildVersion.isEmpty ? nil : buildVersion
+                    publishedBuildVersion: buildVersion.isEmpty ? nil : buildVersion,
+                    feedUpdate: publishedFeedUpdate(in: combinedLog, branch: repository.publishingBranch)
                 )
             }
 
@@ -374,8 +376,20 @@ struct PipelineRunner {
             skippedPublish: false,
             summary: "Published \(version) from \(effectiveSnapshot.sha.prefix(7))",
             releaseChannel: releaseChannel,
-            publishedBuildVersion: buildVersion.isEmpty ? nil : buildVersion
+            publishedBuildVersion: buildVersion.isEmpty ? nil : buildVersion,
+            feedUpdate: publishedFeedUpdate(in: combinedLog, branch: repository.publishingBranch)
         )
+    }
+
+    private func publishedFeedUpdate(in log: String, branch: String) -> DeveloperFeedUpdate? {
+        for line in log.split(whereSeparator: \.isNewline).reversed() {
+            let fields = line.split(separator: " ")
+            guard fields.count == 3, fields[0] == "SHIPHOOK_APPCAST_PUSHED", fields[2] == branch,
+                  fields[1].utf8.count == 40,
+                  fields[1].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { continue }
+            return DeveloperFeedUpdate(branch: branch, commit: String(fields[1]))
+        }
+        return nil
     }
 
     func runPrivateBuild(
@@ -883,7 +897,14 @@ struct PipelineRunner {
             onOutput?("Archiving the app with bundle ID \(bundleIdentifier).\n")
         }
 
-        let archiveResult = try xcodeTools.run(.xcodebuild, arguments: arguments, currentDirectory: workingDirectory, environment: environment, onOutput: onOutput)
+        let archiveResult: CommandResult
+        do {
+            archiveResult = try xcodeTools.run(.xcodebuild, arguments: arguments, currentDirectory: workingDirectory, environment: environment, onOutput: onOutput)
+        } catch CommandError.nonZeroExit(let result) where !adHocSigning && result.output.localizedCaseInsensitiveContains("The timestamp service is not available.") {
+            onOutput?("Apple’s code-signing timestamp service was unavailable. Retrying the archive once.\n")
+            Thread.sleep(forTimeInterval: 5)
+            archiveResult = try xcodeTools.run(.xcodebuild, arguments: arguments, currentDirectory: workingDirectory, environment: environment, onOutput: onOutput)
+        }
         if let bundleIdentifier { try BundleIdentifierOverride.verify(bundleIdentifier, at: artifactPath) }
         return (artifactPath, archiveResult.output)
     }

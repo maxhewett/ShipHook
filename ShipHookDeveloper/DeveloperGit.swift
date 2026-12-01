@@ -230,7 +230,7 @@ struct DeveloperCheckout: Sendable {
     var additionalRemotes: [DeveloperGitRemote] = []
 }
 
-struct DeveloperPushPlan: Equatable, Sendable {
+struct DeveloperPushPlan: Codable, Equatable, Sendable {
     let branch: String
     let head: String
     let upstream: String?
@@ -238,16 +238,66 @@ struct DeveloperPushPlan: Equatable, Sendable {
     let beta: Bool
 }
 
+struct DeveloperPushOptions: Sendable {
+    static let versionKey = "DeveloperWarnAboutReleaseVersions"
+    static let monitoringKey = "DeveloperWarnAboutMonitoredPushes"
+    static let integrateKey = "DeveloperIntegrateShipHookFeedCommits"
+    static let syncFeedKey = "DeveloperAutoSyncShipHookFeedUpdates"
+
+    let checkVersions: Bool
+    let warnAboutMonitoring: Bool
+    let integrateFeedCommits: Bool
+}
+
+struct DeveloperPushReview: Codable, Sendable {
+    let plan: DeveloperPushPlan
+    let monitoredApps: [String]
+    let warnings: [String]
+
+    var message: String {
+        var paragraphs = ["Push \(plan.head.prefix(7)) and its outgoing commits to origin/\(plan.branch)."]
+        if plan.replayFrom != nil {
+            paragraphs.append("ShipHook will integrate incoming appcast updates and replay your unpushed commits before pushing.")
+        }
+        if !monitoredApps.isEmpty {
+            paragraphs.append("ShipHook monitors this branch for \(monitoredApps.joined(separator: ", ")). Pushing may build and publish a new release.")
+        }
+        paragraphs += warnings
+        return paragraphs.joined(separator: "\n\n")
+    }
+
+    static func prepare(checkout: DeveloperCheckout, project: DeveloperProject?, options: DeveloperPushOptions,
+                        serverSettingsCurrent: Bool = true) throws -> DeveloperPushReview {
+        let plan = try DeveloperGit.preparePush(checkout, integrateFeedUpdates: options.integrateFeedCommits)
+        guard let project, options.checkVersions || options.warnAboutMonitoring else {
+            return .init(plan: plan, monitoredApps: [], warnings: [])
+        }
+        let targets = project.pushTargets ?? [
+            DeveloperPushTarget(name: project.name, branch: project.releaseBranch, monitored: project.serverStatus?.mode == .monitoring,
+                                scheme: project.xcodeScheme, product: project.xcodeProductName, configuration: nil,
+                                publishedVersion: nil, publishedBuild: nil, autoIncrementBuild: false, skipsUnchangedBuild: false)
+        ]
+        let monitored = options.warnAboutMonitoring ? targets.filter { $0.branch == plan.branch && $0.monitored }.map(\.name).sorted() : []
+        var warnings = serverSettingsCurrent ? [] : ["Couldn’t refresh server release settings. Using the last known settings."]
+        if options.checkVersions {
+            warnings += DeveloperGit.pushVersionWarnings(plan, targets: targets, checkout: checkout).sorted()
+        }
+        return .init(plan: plan, monitoredApps: monitored, warnings: warnings)
+    }
+}
+
 enum DeveloperBranchSync: Sendable {
     case counts(ahead: Int, behind: Int)
     case remoteUpdated
     case localOnly
+    case appcastUpdates(ahead: Int)
 
     var hasIncoming: Bool {
         switch self {
         case let .counts(_, behind): behind > 0
         case .remoteUpdated: true
         case .localOnly: false
+        case let .appcastUpdates(ahead): ahead == 0
         }
     }
 }
@@ -355,9 +405,10 @@ enum DeveloperGit {
     }
 
     static func workingCopySnapshot(_ checkout: DeveloperCheckout, enabledBranches: [String], releaseBranch: String) throws -> DeveloperWorkingCopyBuild {
+        try checkHead(checkout)
         let root = checkout.path
-        let head = try git(["rev-parse", "HEAD"], at: root)
-        let branch = (try? git(["symbolic-ref", "--quiet", "--short", "HEAD"], at: root)) ?? ""
+        let head = checkout.head
+        let branch = checkout.branch
         let candidates = Array(Set(enabledBranches)).sorted()
         let preferred = [branch, releaseBranch].filter { candidates.contains($0) }
         let base = (preferred + candidates).lazy.compactMap { name -> (String, String)? in
@@ -399,6 +450,7 @@ enum DeveloperGit {
         guard size <= DeveloperWorkingCopyBuild.maximumPatchBytes else {
             throw DeveloperJobError("These changes exceed the 12 MiB Run limit. Push part of the work, fetch, and try again.")
         }
+        try checkHead(checkout)
         return DeveloperWorkingCopyBuild(id: UUID(), branch: sourceBranch, baseCommit: baseCommit, patch: try Data(contentsOf: patchURL))
     }
 
@@ -805,6 +857,7 @@ enum DeveloperGit {
     }
 
     static func finish(_ operation: DeveloperGitOperation, abort: Bool, at checkout: DeveloperCheckout) throws {
+        try checkHead(checkout)
         guard inProgress(at: checkout.path) == operation else {
             throw DeveloperJobError("This Git operation has already ended.")
         }
@@ -899,6 +952,35 @@ enum DeveloperGit {
         let message = try git(["show", "-s", "--format=%B", checkout.head, "--"], at: checkout.path).lowercased()
         return DeveloperPushPlan(branch: checkout.branch, head: checkout.head, upstream: upstream, replayFrom: replayFrom,
                                  beta: ["[beta]", "[shiphook beta]", "[pre-release]", "[prerelease]"].contains { message.contains($0) })
+    }
+
+    static func syncAnnouncedFeedUpdate(
+        _ update: DeveloperFeedUpdate, checkout: DeveloperCheckout
+    ) throws -> (checkout: DeveloperCheckout, status: DeveloperBranchSync?)? {
+        guard update.branch == checkout.branch, checkout.operation == nil,
+              update.commit.utf8.count == 40,
+              update.commit.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              !isAncestor(update.commit, of: checkout.head, at: checkout.path) else { return nil }
+        try checkHead(checkout)
+        guard try remoteBranchTip(checkout) == update.commit else { return nil }
+
+        let branchRef = "refs/heads/\(checkout.branch)"
+        let tracking = "refs/remotes/origin/\(checkout.branch)"
+        _ = try git(["fetch", "--no-tags", "origin", "+\(branchRef):\(tracking)"], at: checkout.path)
+        guard try git(["rev-parse", "--verify", tracking], at: checkout.path) == update.commit,
+              checkout.trackingHead.map({ isAncestor($0, of: update.commit, at: checkout.path) }) != false,
+              let base = try? git(["merge-base", checkout.head, update.commit], at: checkout.path), !base.isEmpty,
+              let sync = compare(checkout.head, with: update.commit, at: checkout.path),
+              case let .counts(ahead, behind) = sync, behind > 0,
+              try hasOnlyFeedUpdates(from: base, through: update.commit, at: checkout.path) else { return nil }
+
+        try checkHead(checkout)
+        guard ahead == 0, inProgress(at: checkout.path) == nil,
+              try !status(at: checkout.path).contains(where: { !$0.isUntracked }) else {
+            return (try inspect(checkout.path), .appcastUpdates(ahead: ahead))
+        }
+        _ = try git(["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", update.commit], at: checkout.path)
+        return (try inspect(checkout.path), nil)
     }
 
     private static func hasOnlyFeedUpdates(from base: String, through tip: String, at path: URL) throws -> Bool {

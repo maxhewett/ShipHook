@@ -796,6 +796,7 @@ publish_appcast_commit_if_possible() (
   local commit_message="chore(shiphook): update ${channel_prefix}appcast for ${APP_NAME} ${VERSION} [shiphook skip]"
   git -C "$commit_directory" commit -m "$commit_message" --only -- "${files_to_add[@]}"
   git -C "$commit_directory" push origin "HEAD:refs/heads/$feed_branch"
+  printf 'SHIPHOOK_APPCAST_PUSHED %s %s\n' "$(git -C "$commit_directory" rev-parse HEAD)" "$feed_branch"
 )
 
 publish_appcast_commit_if_possible

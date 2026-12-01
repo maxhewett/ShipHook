@@ -670,9 +670,26 @@ struct BuildRecord: Codable, Hashable, Identifiable {
     var authorProfileURL: URL?
     var summary: String?
     var logPath: String?
+    var feedUpdate: DeveloperFeedUpdate? = nil
 }
 
 extension RepositoryConfiguration {
+    var xcodeProjectGroup: ShipHookXcodeProject? {
+        guard buildMode == .xcodeArchive, let xcode, !localCheckoutPath.isEmpty else { return nil }
+        let projectPath = xcode.projectPath.flatMap { $0.isEmpty ? nil : $0 } ?? xcode.sanitizedWorkspacePath
+        guard let projectPath else { return nil }
+
+        let checkout = URL(fileURLWithPath: (localCheckoutPath as NSString).expandingTildeInPath, isDirectory: true)
+        let working = workingDirectory.map { directory in
+            URL(fileURLWithPath: (directory as NSString).expandingTildeInPath, isDirectory: true, relativeTo: checkout)
+        } ?? checkout
+        let container = URL(fileURLWithPath: (projectPath as NSString).expandingTildeInPath, relativeTo: working)
+            .standardizedFileURL.resolvingSymlinksInPath()
+        let prefix = checkout.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        guard container.path.hasPrefix(prefix) else { return nil }
+        return ShipHookXcodeProject(repository: "\(owner)/\(repo)".lowercased(), path: String(container.path.dropFirst(prefix.count)))
+    }
+
     mutating func moveCheckout(to folder: String) {
         let original = (localCheckoutPath as NSString).expandingTildeInPath
         guard !original.isEmpty else { localCheckoutPath = folder; return }

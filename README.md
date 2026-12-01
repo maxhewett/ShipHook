@@ -69,7 +69,7 @@ developer="/Applications/ShipHook Developer.app/Contents/MacOS/ShipHook Develope
 "$developer" --cli download PROJECT_ID JOB_ID ./preview.zip
 ```
 
-The CLI runs under your macOS account and uses the opted-in project's saved connection. It emits JSON and keeps the credential in Keychain. Run `--cli help` for all commands, including `check` and the Developer ID signed `test` build type. Publishing stays in the app's release controls.
+The CLI runs under your macOS account and uses the opted-in project’s saved connection. It emits JSON and keeps the credential in Keychain. Git writes, working-copy and archive uploads, and publishing have separate project permissions. See the [wiki instructions for AI agents](website/guide/agents.html) for push reviews, build queries and Git recovery commands.
 
 ## Web Dashboard Accounts
 

@@ -12,26 +12,29 @@ enum DeveloperProjectIcon {
 
     static func dataURL(in checkout: URL, scheme: String?, product: String?, projectName: String) -> String? {
         let root = checkout.resolvingSymlinksInPath()
-        let targets = ProjectInspector().findXcodeContainers(under: root)
-            .filter { $0.pathExtension == "xcodeproj" }
-            .flatMap { targets(in: $0, checkout: root, names: [scheme, product, projectName]) }
+        let projects = ProjectInspector().findXcodeContainers(under: root).filter { $0.pathExtension == "xcodeproj" }
+        let targetNames = [scheme, product, projectName]
+        let targets = projects.flatMap { project in
+            Self.targets(in: project, checkout: root, names: targetNames)
+        }
         let target = targets.filter { $0.score > 0 }.max { $0.score < $1.score }
             ?? (targets.count == 1 ? targets.first : nil)
-        let names = [target?.iconName, target?.infoIcon, product, scheme, projectName, "AppIcon"]
-            .compactMap { $0 }.map { ($0 as NSString).deletingPathExtension.lowercased() }
+        let iconNames = [target?.iconName, target?.infoIcon, product, scheme, projectName, "AppIcon"]
+        let names = iconNames.compactMap { $0 }.map { ($0 as NSString).deletingPathExtension.lowercased() }
         let sources = iconSources(in: root)
-        let candidates = sources.compactMap { source -> (URL, Int)? in
+        let candidates: [(source: URL, score: Int)] = sources.compactMap { source in
             let name = source.deletingPathExtension().lastPathComponent.lowercased()
             guard let priority = names.firstIndex(of: name) else { return nil }
             let isTargetResource = target?.resources.contains(source.lastPathComponent) == true
                 || target?.resources.contains(source.deletingLastPathComponent().lastPathComponent) == true
             let kind = source.pathExtension.lowercased() == "icon" ? 0 : 1
             return (source, priority * 10 + kind - (isTargetResource ? 4 : 0))
-        }.sorted {
-            $0.1 == $1.1 ? $0.0.path.count < $1.0.path.count : $0.1 < $1.1
+        }
+        let ranked = candidates.sorted { lhs, rhs in
+            lhs.score == rhs.score ? lhs.source.path.count < rhs.source.path.count : lhs.score < rhs.score
         }
 
-        for (source, _) in candidates {
+        for (source, _) in ranked {
             let png: Data?
             switch source.pathExtension.lowercased() {
             case "icon": png = compileComposerIcon(source)

@@ -1115,10 +1115,10 @@ private struct DeveloperGraphRow: View {
     var body: some View {
         Canvas { context, size in
             let height = size.height
-            func x(_ lane: Int) -> Double { 7 + Double(lane) * 11 }
+            func x(_ lane: Int) -> CGFloat { 7 + CGFloat(lane) * 11 }
             for edge in row.edges {
-                let y1 = height * edge.start
-                let y2 = height * edge.end
+                let y1 = height * CGFloat(edge.start)
+                let y2 = height * CGFloat(edge.end)
                 let x1 = x(edge.from)
                 let x2 = x(edge.to)
                 var path = Path()

@@ -573,6 +573,8 @@ struct DesktopWebAccount: Identifiable {
 enum DeveloperServerCommand {
     case project(String, canPublish: Bool, canImportArchive: Bool, canRunWorkingCopy: Bool = false)
     case status(String)
+    case releases(String)
+    case releaseLog(String)
     case check(String)
     case jobs(String, tokenID: String)
     case submit(DeveloperJobRequest)
@@ -586,7 +588,8 @@ enum DeveloperServerCommand {
 
     var repositoryID: String {
         switch self {
-        case let .project(id, _, _, _), let .status(id), let .check(id), let .jobs(id, _), let .file(id, _, _, _),
+        case let .project(id, _, _, _), let .status(id), let .releases(id), let .releaseLog(id),
+             let .check(id), let .jobs(id, _), let .file(id, _, _, _),
              let .runWorkingCopy(id, _, _), let .stopWorkingCopy(id, _, _),
              let .beginArchive(id, _, _), let .archiveChunk(id, _, _, _, _),
              let .finishArchive(id, _, _), let .cancelArchive(id, _, _): id
@@ -598,9 +601,11 @@ enum DeveloperServerCommand {
 enum DeveloperServerResponse {
     case project(DeveloperProject)
     case status(DeveloperProjectServerStatus)
+    case releases([DeveloperReleaseBuild])
+    case releaseLog(DeveloperReleaseLog)
     case jobs([DeveloperJob])
     case job(DeveloperJob)
-    case file(URL)
+    case file(URL, diagnostic: String? = nil)
     case upload(UUID)
     case offset(Int)
     case canceled(Bool)
@@ -935,6 +940,12 @@ final class WebDashboardServer {
         }
         server.GET["/api/v1/developer/status"] = { [weak self] request in
             self?.handleDeveloperRequest(request, route: .status) ?? .internalServerError
+        }
+        server.GET["/api/v1/developer/releases"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .releases) ?? .internalServerError
+        }
+        server.GET["/api/v1/developer/build-log"] = { [weak self] request in
+            self?.handleDeveloperRequest(request, route: .releaseLog) ?? .internalServerError
         }
         server.POST["/api/v1/developer/check"] = { [weak self] request in
             self?.handleDeveloperRequest(request, route: .check) ?? .internalServerError
@@ -1769,7 +1780,8 @@ final class WebDashboardServer {
             }
             switch action {
             case .start:
-                return jsonResponse(for: try securityController.beginDeveloperSignIn(), request: request)
+                let preferredProjectID = queryValue("project", in: request).flatMap { $0.utf8.count <= 255 ? $0 : nil }
+                return jsonResponse(for: try securityController.beginDeveloperSignIn(preferredProjectID: preferredProjectID), request: request)
             case .startSetup:
                 let setup = try decodeRequest(DeveloperProjectSetup.self, from: request)
                 guard Self.validSetup(setup) else {
@@ -1831,7 +1843,8 @@ final class WebDashboardServer {
             .filter { $0.configuration.buildMode == .xcodeArchive }
             .map { (id: $0.id, name: $0.name, slug: $0.runtime.slug) }
         return htmlResponse(
-            securityController.developerSignInApprovalHTML(id: id, username: username, projects: projects),
+            securityController.developerSignInApprovalHTML(id: id, username: username, projects: projects,
+                                                          preferredProjectID: securityController.developerPreferredProjectID(id)),
             request: request,
             // A form navigation under no-referrer can send Origin: null.
             extraHeaders: ["Referrer-Policy": "same-origin"]
@@ -1888,7 +1901,10 @@ final class WebDashboardServer {
         }
     }
 
-    private enum DeveloperRoute { case project, status, check, list, submit, runWorkingCopy, stopWorkingCopy, log, download, beginArchive, archiveChunk, finishArchive, cancelArchive }
+    private enum DeveloperRoute {
+        case project, status, releases, releaseLog, check, list, submit, runWorkingCopy, stopWorkingCopy, log, download
+        case beginArchive, archiveChunk, finishArchive, cancelArchive
+    }
 
     private func performDeveloper(_ command: DeveloperServerCommand) throws -> DeveloperServerResponse {
         try DispatchQueue.main.sync {
@@ -1908,6 +1924,11 @@ final class WebDashboardServer {
                                    canRunWorkingCopy: access.canRunWorkingCopy)
             case .status:
                 command = .status(access.repositoryID)
+            case .releases:
+                command = .releases(access.repositoryID)
+            case .releaseLog:
+                guard access.canPublish else { return unauthorizedJSONResponse(request: request) }
+                command = .releaseLog(access.repositoryID)
             case .check:
                 command = .check(access.repositoryID)
             case .list:
@@ -1965,19 +1986,24 @@ final class WebDashboardServer {
                 }
                 return jsonResponse(for: status, request: request)
             case let .jobs(jobs): return jsonResponse(for: jobs, request: request)
+            case let .releases(releases): return jsonResponse(for: releases, request: request)
+            case let .releaseLog(log): return jsonResponse(for: log, request: request)
             case let .upload(id): return jsonResponse(for: id, request: request)
             case let .offset(offset): return jsonResponse(for: offset, request: request)
             case let .canceled(canceled): return jsonResponse(for: canceled, request: request)
             case let .job(job):
                 securityController.recordAuditEvent(action: "developer.job.\(job.request.action.rawValue)", detail: "\(access.repositoryID) \(job.request.archiveName ?? job.request.commit) \(job.id)", request: request, username: access.username)
                 return jsonResponse(for: job, request: request)
-            case let .file(url):
+            case let .file(url, diagnostic):
                 guard let handle = try? FileHandle(forReadingFrom: url),
                       let size = try? handle.seekToEnd() else { return .notFound }
                 if route == .log {
                     defer { try? handle.close() }
                     try handle.seek(toOffset: size > 128_000 ? size - 128_000 : 0)
-                    let data = try handle.read(upToCount: 128_000) ?? Data()
+                    var data = try handle.read(upToCount: 128_000) ?? Data()
+                    if size > 128_000, let diagnostic, !diagnostic.isEmpty {
+                        data.insert(contentsOf: Data("Build error\n\(diagnostic)\n\nBuild log tail\n".utf8), at: 0)
+                    }
                     return rawResponse(statusCode: 200, reason: "OK", body: data, contentType: "text/plain; charset=utf-8", request: request)
                 }
                 try handle.seek(toOffset: 0)
@@ -5918,6 +5944,7 @@ private final class WebDashboardSecurityController {
         let secretHash: String
         let expiresAt: Date
         let setup: DeveloperProjectSetup?
+        let preferredProjectID: String?
         var approval: Approval?
         var preparingProject = false
         var setupError: String?
@@ -6165,7 +6192,7 @@ private final class WebDashboardSecurityController {
         )
     }
 
-    func beginDeveloperSignIn(setup: DeveloperProjectSetup? = nil) throws -> DeveloperSignInChallenge {
+    func beginDeveloperSignIn(setup: DeveloperProjectSetup? = nil, preferredProjectID: String? = nil) throws -> DeveloperSignInChallenge {
         try queue.sync {
             guard !settings.admins.isEmpty else {
                 throw SecurityError.invalidInput("Create a web account in ShipHook → Settings → Automation → Web Accounts on the build Mac, then try again.")
@@ -6176,7 +6203,8 @@ private final class WebDashboardSecurityController {
             let id = UUID()
             let secret = UUID().uuidString + UUID().uuidString
             developerSignIns[id] = PendingDeveloperSignIn(
-                secretHash: Self.apiTokenHash(secret), expiresAt: now.addingTimeInterval(600), setup: setup
+                secretHash: Self.apiTokenHash(secret), expiresAt: now.addingTimeInterval(600), setup: setup,
+                preferredProjectID: preferredProjectID
             )
             return DeveloperSignInChallenge(id: id, secret: secret, verificationCode: String(id.uuidString.prefix(6)))
         }
@@ -6191,6 +6219,10 @@ private final class WebDashboardSecurityController {
 
     func developerProjectSetup(_ id: UUID) -> DeveloperProjectSetup? {
         queue.sync { developerSignIns[id]?.setup }
+    }
+
+    func developerPreferredProjectID(_ id: UUID) -> String? {
+        queue.sync { developerSignIns[id]?.preferredProjectID }
     }
 
     func reserveDeveloperSetup(_ id: UUID, request: HttpRequest) throws -> String {
@@ -6978,7 +7010,9 @@ private final class WebDashboardSecurityController {
         """)
     }
 
-    func developerSignInApprovalHTML(id: UUID, username: String, projects: [(id: String, name: String, slug: String)]) -> String {
+    func developerSignInApprovalHTML(
+        id: UUID, username: String, projects: [(id: String, name: String, slug: String)], preferredProjectID: String?
+    ) -> String {
         guard !projects.isEmpty else {
             return developerSignInMessageHTML(
                 title: "Add a project to ShipHook",
@@ -6986,9 +7020,11 @@ private final class WebDashboardSecurityController {
             )
         }
         let options = projects.map { project in
-            "<option value=\"\(escapeHTML(project.id))\">\(escapeHTML(project.name)) · \(escapeHTML(project.slug))</option>"
+            let selected = project.id == preferredProjectID ? " selected" : ""
+            return "<option value=\"\(escapeHTML(project.id))\"\(selected)>\(escapeHTML(project.name)) · \(escapeHTML(project.slug))</option>"
         }.joined()
-        let placeholder = projects.count > 1 ? "<option value=\"\" disabled selected>Choose a project</option>" : ""
+        let needsChoice = projects.count > 1 && !projects.contains { $0.id == preferredProjectID }
+        let placeholder = needsChoice ? "<option value=\"\" disabled selected>Choose a project</option>" : ""
         return pageHTML(
             title: "Connect ShipHook Developer",
             body: """

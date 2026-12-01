@@ -41,6 +41,8 @@ final class AppState: ObservableObject {
     @Published private(set) var buildCommitAuthorProfileURLs: [String: URL] = [:]
     @Published private(set) var latestPublishedVersions: [String: AppcastVersion] = [:]
     private var latestPublishedBetaVersions: [String: AppcastVersion] = [:]
+    private var publishedFeedUpdates: [String: [String: (update: DeveloperFeedUpdate, date: Date)]] = [:]
+    private var rollbackFeedUpdates: [String: (update: DeveloperFeedUpdate, date: Date)] = [:]
     private var publishedVersionsRefresh: UUID?
     @Published private(set) var releasesByRepository: [String: [GitHubReleaseSummary]] = [:]
     @Published private(set) var releaseExplorerErrors: [String: String] = [:]
@@ -349,6 +351,8 @@ final class AppState: ObservableObject {
             latestBuildByRepository.removeValue(forKey: repositoryID)
             latestPublishedVersions.removeValue(forKey: repositoryID)
             latestPublishedBetaVersions.removeValue(forKey: repositoryID)
+            publishedFeedUpdates.removeValue(forKey: repositoryID)
+            rollbackFeedUpdates.removeValue(forKey: repositoryID)
             releasesByRepository.removeValue(forKey: repositoryID)
             webIconDataByRepositoryID.removeValue(forKey: repositoryID)
             releaseExplorerErrors.removeValue(forKey: repositoryID)
@@ -694,7 +698,12 @@ final class AppState: ObservableObject {
                     repository: repository,
                     release: release,
                     token: token,
-                    githubAPI: githubAPI
+                    githubAPI: githubAPI,
+                    onFeedPush: { update in
+                        await MainActor.run {
+                            self.rollbackFeedUpdates[repositoryID] = (update, Date())
+                        }
+                    }
                 )
 
                 let releases = try await githubAPI.listReleases(
@@ -1707,7 +1716,8 @@ final class AppState: ObservableObject {
                 authorAvatarURL: snapshot.authorAvatarURL,
                 authorProfileURL: snapshot.authorProfileURL,
                 summary: outcome.summary,
-                logPath: outcome.logPath
+                logPath: outcome.logPath,
+                feedUpdate: outcome.feedUpdate
             )
             appendBuildRecord(historyRecord)
             recordPublishedVersion(outcome, repository: repository)
@@ -2265,10 +2275,11 @@ final class AppState: ObservableObject {
             FileManager.default.fileExists(atPath: path) && URL(fileURLWithPath: path).pathExtension == "app"
                 ? Self.pngDataURL(from: NSWorkspace.shared.icon(forFile: path)) : nil
         }
-        let pushTargets = configuration.repositories.filter {
+        let configuredApps = configuration.repositories.filter {
             $0.owner.caseInsensitiveCompare(repository.owner) == .orderedSame &&
                 $0.repo.caseInsensitiveCompare(repository.repo) == .orderedSame
-        }.map { app in
+        }
+        let pushTargets = configuredApps.map { app in
             let published = latestPublishedVersions[app.id]
             let beta = latestPublishedBetaVersions[app.id]
             return DeveloperPushTarget(name: app.name, branch: app.branch,
@@ -2279,6 +2290,13 @@ final class AppState: ObservableObject {
                                        skipsUnchangedBuild: app.githubOnlyReleases != true && (app.sparkle?.skipIfVersionIsNotNewer ?? true),
                                        publishedBetaVersion: beta?.marketingVersion, publishedBetaBuild: beta?.buildVersion)
         }
+        let xcodeGroup = repository.xcodeProjectGroup
+        let siblings = xcodeGroup.map { group in
+            configuredApps.compactMap { app -> DeveloperXcodeSibling? in
+                guard app.id != repository.id, app.xcodeProjectGroup == group, let scheme = app.xcode?.scheme else { return nil }
+                return DeveloperXcodeSibling(id: app.id, name: app.name, scheme: scheme, branch: app.branch)
+            }
+        }
         return DeveloperProject(
             id: repository.id, name: repository.name, owner: repository.owner, repository: repository.repo,
             releaseBranch: repository.branch, testBranches: developerBranches(for: repository), canPublish: canPublish,
@@ -2288,7 +2306,8 @@ final class AppState: ObservableObject {
             publishesSparkleFeed: repository.githubOnlyReleases != true,
             supportsPreviewBuilds: true, canRunWorkingCopy: canRunWorkingCopy, iconDataURL: iconDataURL,
             serverStatus: developerServerStatus(for: repository), xcodeScheme: repository.xcode?.scheme,
-            xcodeProductName: repository.xcode?.appName, supportsServerCheck: true, pushTargets: pushTargets
+            xcodeProductName: repository.xcode?.appName, supportsServerCheck: true, pushTargets: pushTargets,
+            supportsReleaseQueries: true, xcodeProject: xcodeGroup, xcodeSiblings: siblings
         )
     }
 
@@ -2296,10 +2315,23 @@ final class AppState: ObservableObject {
         let state = repoStates[repository.id]
         let mode: DeveloperProjectServerStatus.Mode = repository.releaseMode == .manual
             ? .manual : (repository.isEnabled ? .monitoring : .paused)
+        let siblingIDs = configuration.repositories.filter {
+            $0.owner.caseInsensitiveCompare(repository.owner) == .orderedSame &&
+                $0.repo.caseInsensitiveCompare(repository.repo) == .orderedSame
+        }.map(\.id)
+        var seenBranches: Set<String> = []
+        let publishedUpdates = siblingIDs.flatMap { id in
+            publishedFeedUpdates[id].map { Array($0.values) } ?? []
+        }
+        let feedUpdates = (publishedUpdates + siblingIDs.compactMap { rollbackFeedUpdates[$0] })
+            .sorted { $0.date > $1.date }.map(\.update)
+            .filter { seenBranches.insert($0.branch).inserted }
+            .sorted { $0.branch < $1.branch }
         return DeveloperProjectServerStatus(
             mode: mode, activity: state?.activity.rawValue, summary: state?.buildDetail ?? state?.summary,
             lastCheck: state?.lastCheckDate, lastBuild: state?.lastSuccessDate, lastBuiltCommit: state?.lastBuiltSHA,
-            buildPhase: state?.buildPhase.rawValue, lastActionWasCheck: state?.lastActionWasDeveloperCheck
+            buildPhase: state?.buildPhase.rawValue, lastActionWasCheck: state?.lastActionWasDeveloperCheck,
+            feedUpdates: feedUpdates
         )
     }
 
@@ -2314,6 +2346,14 @@ final class AppState: ObservableObject {
                                              canRunWorkingCopy: canRunWorkingCopy))
         case .status:
             return .status(developerServerStatus(for: repository))
+        case .releases:
+            return .releases(history(for: repository.id).prefix(50).map { record in
+                DeveloperReleaseBuild(id: record.id, version: record.version, commit: record.sha, builtAt: record.builtAt,
+                                      channel: record.releaseChannel?.rawValue, summary: record.summary)
+            })
+        case .releaseLog:
+            let log = repoStates[repository.id]?.lastLog ?? ""
+            return .releaseLog(DeveloperReleaseLog(status: developerServerStatus(for: repository), log: String(log.suffix(128_000))))
         case .check:
             guard !checkingRepositoryIDs.contains(repository.id), !inFlightBuilds.contains(repository.id),
                   queuedBuilds[repository.id] == nil, activeDeveloperJob?.request.repositoryID != repository.id else {
@@ -2375,7 +2415,7 @@ final class AppState: ObservableObject {
                 throw DeveloperJobError("The requested build file is unavailable.")
             }
             let path = developerJobs.directory(for: job.id).appendingPathComponent(file.rawValue)
-            return .file(path)
+            return .file(path, diagnostic: file == .log && job.state == .failed ? job.detail : nil)
         case let .beginArchive(_, tokenID, input):
             try validateArchiveConfiguration(repository)
             return .upload(try developerJobs.beginUpload(input, repositoryID: repository.id, tokenID: tokenID))
@@ -2526,7 +2566,7 @@ final class AppState: ObservableObject {
                 id: job.id.uuidString, repositoryID: repository.id, repositoryName: repository.name,
                 version: outcome.version, sha: outcome.builtSHA, builtAt: Date(), releaseChannel: outcome.releaseChannel,
                 authorLogin: snapshot.authorLogin, authorAvatarURL: snapshot.authorAvatarURL,
-                authorProfileURL: snapshot.authorProfileURL, summary: outcome.summary, logPath: outcome.logPath
+                authorProfileURL: snapshot.authorProfileURL, summary: outcome.summary, logPath: outcome.logPath, feedUpdate: outcome.feedUpdate
             ))
             updateState(for: repository.id) {
                 $0.lastBuiltSHA = outcome.builtSHA
@@ -2717,12 +2757,14 @@ final class AppState: ObservableObject {
             buildHistory = []
             buildHistoryByRepository = [:]
             latestBuildByRepository = [:]
+            publishedFeedUpdates = [:]
             lastGlobalError = error.localizedDescription
         }
     }
 
     private func appendBuildRecord(_ record: BuildRecord) {
         buildHistory.insert(record, at: 0)
+        indexFeedUpdate(for: record)
         var records = buildHistoryByRepository[record.repositoryID] ?? []
         records.insert(record, at: 0)
         buildHistoryByRepository[record.repositoryID] = records
@@ -2736,8 +2778,10 @@ final class AppState: ObservableObject {
 
     private func rebuildBuildHistoryIndex() {
         var grouped: [String: [BuildRecord]] = [:]
+        publishedFeedUpdates = [:]
         for record in buildHistory {
             grouped[record.repositoryID, default: []].append(record)
+            indexFeedUpdate(for: record)
         }
 
         for key in grouped.keys {
@@ -2746,6 +2790,12 @@ final class AppState: ObservableObject {
 
         buildHistoryByRepository = grouped
         latestBuildByRepository = grouped.compactMapValues { $0.first }
+    }
+
+    private func indexFeedUpdate(for record: BuildRecord) {
+        guard let update = record.feedUpdate,
+              publishedFeedUpdates[record.repositoryID]?[update.branch].map({ $0.date > record.builtAt }) != true else { return }
+        publishedFeedUpdates[record.repositoryID, default: [:]][update.branch] = (update, record.builtAt)
     }
 
     private func pruneGeneratedData(for repository: RepositoryConfiguration) {
@@ -3009,7 +3059,8 @@ final class AppState: ObservableObject {
         repository: RepositoryConfiguration,
         release: GitHubReleaseSummary,
         token: String?,
-        githubAPI: GitHubAPI
+        githubAPI: GitHubAPI,
+        onFeedPush: @Sendable (DeveloperFeedUpdate) async -> Void
     ) async throws -> String {
         guard let token, !token.isEmpty else {
             throw NSError(
@@ -3087,6 +3138,9 @@ final class AppState: ObservableObject {
         let commitMessage = "chore(shiphook): rollback \(channelPrefix)release \(release.versionLabel) [shiphook skip]"
         _ = try processRunner.run("git", arguments: ["commit", "-m", commitMessage], currentDirectory: checkoutPath)
         _ = try processRunner.run("git", arguments: ["push", "origin", "HEAD:\(ref)"], currentDirectory: checkoutPath)
+        if let tip = try? processRunner.run("git", arguments: ["rev-parse", "HEAD"], currentDirectory: checkoutPath).output {
+            await onFeedPush(DeveloperFeedUpdate(branch: branch, commit: tip.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
 
         try await githubAPI.deleteRelease(
             owner: repository.owner,

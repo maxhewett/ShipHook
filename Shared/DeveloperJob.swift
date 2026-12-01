@@ -28,6 +28,20 @@ enum DeveloperJobAction: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+struct ShipHookXcodeProject: Codable, Hashable, Sendable {
+    let repository: String
+    let path: String
+
+    var name: String { ((path as NSString).lastPathComponent as NSString).deletingPathExtension }
+}
+
+struct DeveloperXcodeSibling: Codable, Equatable, Identifiable {
+    let id: String
+    let name: String
+    let scheme: String
+    let branch: String
+}
+
 struct DeveloperProject: Codable, Identifiable, Equatable {
     var id: String
     var name: String
@@ -48,8 +62,25 @@ struct DeveloperProject: Codable, Identifiable, Equatable {
     var xcodeProductName: String? = nil
     var supportsServerCheck: Bool? = nil
     var pushTargets: [DeveloperPushTarget]? = nil
+    var supportsReleaseQueries: Bool? = nil
+    var xcodeProject: ShipHookXcodeProject? = nil
+    var xcodeSiblings: [DeveloperXcodeSibling]? = nil
 
     var slug: String { "\(owner)/\(repository)" }
+}
+
+struct DeveloperReleaseBuild: Codable {
+    let id: String
+    let version: String
+    let commit: String
+    let builtAt: Date
+    let channel: String?
+    let summary: String?
+}
+
+struct DeveloperReleaseLog: Codable {
+    let status: DeveloperProjectServerStatus
+    let log: String
 }
 
 struct DeveloperPushTarget: Codable, Equatable, Sendable {
@@ -88,6 +119,7 @@ struct DeveloperProjectServerStatus: Codable, Equatable {
     let lastBuiltCommit: String?
     var buildPhase: String? = nil
     var lastActionWasCheck: Bool? = nil
+    var feedUpdates: [DeveloperFeedUpdate]? = nil
 
     var isBusy: Bool { activity == "polling" || activity == "building" }
 
@@ -108,6 +140,11 @@ struct DeveloperProjectServerStatus: Codable, Equatable {
         default: nil
         }
     }
+}
+
+struct DeveloperFeedUpdate: Codable, Hashable, Sendable {
+    let branch: String
+    let commit: String
 }
 
 enum DeveloperBuildStage: String, Codable, CaseIterable {
